@@ -139,4 +139,5 @@ cargo test --offline
 - 队列页暂不支持拖拽排序或删除单项；随机 / 循环模式尚未实现，留待后续打磨。
 - 无缓存时的 128 首预览歌曲没有真实音频，点击会在播放条提示先连接 Navidrome 同步曲库。
 - `vendor/mpv/libmpv-2.dll`（约 117 MB）超出 GitHub 单文件限制，不纳入 Git；本地保留在 `vendor/mpv/`，后续可在 Release 或文档中提供下载方式。
-- 当前没有 Git 远端仓库；等正式发版时再建 GitHub 仓库并推送。
+- 远端仓库：`https://github.com/zflgm/music-one`（公开，`main` 分支）。
+- 第一阶段功能打磨的参考项目源码级盘点与差距报告见 [docs/REFERENCE_FEATURE_ANALYSIS.md](docs/REFERENCE_FEATURE_ANALYSIS.md)。
