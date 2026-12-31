@@ -127,14 +127,21 @@ pub(super) fn render_field_content(
     let chars: Vec<char> = display.chars().collect();
     let len = chars.len();
     let cursor = edit.cursor.min(len);
-    let selection = edit
-        .selection()
-        .map(|range| range.start.min(len)..range.end.min(len));
-    let marked = edit
-        .marked
-        .clone()
-        .map(|range| range.start.min(len)..range.end.min(len))
-        .filter(|range| !range.is_empty());
+    // 光标与选区/预编辑只属于当前聚焦的字段；未聚焦的输入框不绘制也不闪烁。
+    let selection = if focused {
+        edit.selection()
+            .map(|range| range.start.min(len)..range.end.min(len))
+    } else {
+        None
+    };
+    let marked = if focused {
+        edit.marked
+            .clone()
+            .map(|range| range.start.min(len)..range.end.min(len))
+            .filter(|range| !range.is_empty())
+    } else {
+        None
+    };
 
     let mut boundaries = vec![0usize, len, cursor];
     if let Some(selection) = &selection {
@@ -150,7 +157,7 @@ pub(super) fn render_field_content(
     boundaries.retain(|position| *position <= len);
 
     for (index, &position) in boundaries.iter().enumerate() {
-        if position == cursor {
+        if focused && position == cursor {
             row = row.child(caret_element(cursor_visible));
         }
         let Some(&next) = boundaries.get(index + 1) else {
