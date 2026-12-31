@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="240" height="240">
+  <defs>
+    
+    <linearGradient id="appleMusicGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FB5C74" />
+      <stop offset="100%" stop-color="#FA233B" />
+    </linearGradient>
+    
+    
+    <filter id="iconShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#FA233B" flood-opacity="0.28" />
+    </filter>
+  </defs>
+
+  
+  <rect x="8" y="8" width="104" height="104" rx="24" ry="24" fill="url(#appleMusicGrad)" filter="url(#iconShadow)" />
+
+  
+  <path fill="#FFFFFF" d="M81.5 29.8c-.4-.3-1-.5-1.6-.4l-33 6.2c-1.4.3-2.4 1.5-2.4 2.9v37.8c-1.9-1-4.3-1.4-6.8-.9-5.2 1-8.7 5.2-7.8 9.4.9 4.2 5.8 6.8 11 5.8 4.6-.9 8-4.4 8.1-8.2V51.8l28-5.3v23.8c-1.9-1-4.3-1.4-6.8-.9-5.2 1-8.7 5.2-7.8 9.4.9 4.2 5.8 6.8 11 5.8 4.6-.9 8-4.4 8.1-8.2V31.8c0-.8-.3-1.5-1-2z" />
+</svg>

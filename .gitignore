@@ -1,0 +1,6 @@
+/target/
+/.run-home/
+# libmpv-2.dll 约 117 MB，超出 GitHub 单文件限制，不纳入 Git；本地保留在 vendor/mpv/。
+/vendor/mpv/libmpv-2.dll
+**/*.rs.bk
+.DS_Store

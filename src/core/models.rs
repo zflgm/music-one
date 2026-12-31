@@ -1,0 +1,102 @@
+use serde::{Deserialize, Serialize};
+
+/// 曲库/音源类型。Batch 1 只用于数据模型和配置，Batch 2 起接入 Navidrome。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    /// 本地文件夹里的音频文件。
+    #[default]
+    Local,
+    /// 家用 NAS 上的 Navidrome（Subsonic / OpenSubsonic API）。
+    Navidrome,
+    /// LX Music 兼容的自定义音源脚本（后续独立批次评估）。
+    LxMusic,
+}
+
+impl SourceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceKind::Local => "本地曲库",
+            SourceKind::Navidrome => "Navidrome",
+            SourceKind::LxMusic => "自定义音源",
+        }
+    }
+}
+
+/// 客户端统一使用的歌曲模型。曲库真相源是 Navidrome 或本地文件，SQLite 只是缓存。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Track {
+    /// 来源内唯一 ID；本地曲库可以是路径，Navidrome 是歌曲 ID。
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_id: Option<String>,
+    pub duration_secs: u32,
+    pub track_number: Option<u32>,
+    pub source: SourceKind,
+    pub cover_url: Option<String>,
+}
+
+impl Track {
+    pub fn duration_text(&self) -> String {
+        format_duration(self.duration_secs)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Album {
+    pub id: String,
+    pub name: String,
+    pub artist: String,
+    pub year: Option<u32>,
+    pub song_count: u32,
+    pub cover_url: Option<String>,
+    pub source: SourceKind,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
+    pub album_count: u32,
+    pub source: SourceKind,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    pub song_count: u32,
+    pub source: SourceKind,
+}
+
+pub fn format_duration(total_secs: u32) -> String {
+    let minutes = total_secs / 60;
+    let seconds = total_secs % 60;
+    format!("{minutes:02}:{seconds:02}")
+}
+
+pub fn format_position(position_secs: f64) -> String {
+    if !position_secs.is_finite() || position_secs <= 0.0 {
+        return "00:00".into();
+    }
+    format_duration(position_secs.floor() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_formatting() {
+        assert_eq!(format_duration(0), "00:00");
+        assert_eq!(format_duration(226), "03:46");
+        assert_eq!(format_duration(3661), "61:01");
+        assert_eq!(format_position(74.9), "01:14");
+        assert_eq!(format_position(f64::NAN), "00:00");
+    }
+}
