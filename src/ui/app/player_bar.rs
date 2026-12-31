@@ -22,17 +22,17 @@ impl MusicApp {
             .filter(|text| !text.is_empty())
             .or_else(|| state.error.clone());
         let (title, subtitle, subtitle_color) = match (current_track, error_text) {
-            (Some(track), Some(error)) => (track.title.clone(), error, theme::DANGER),
+            (Some(track), Some(error)) => (track.title.clone(), error, theme::DANGER()),
             (Some(track), None) => (
                 track.title.clone(),
                 format!("{} · {}", track.artist, track.album),
-                theme::TEXT_MUTED,
+                theme::TEXT_MUTED(),
             ),
-            (None, Some(error)) => ("未在播放".to_string(), error, theme::DANGER),
+            (None, Some(error)) => ("未在播放".to_string(), error, theme::DANGER()),
             (None, None) => (
                 "未在播放".to_string(),
                 "点击列表中的歌曲开始播放".to_string(),
-                theme::TEXT_MUTED,
+                theme::TEXT_MUTED(),
             ),
         };
 
@@ -56,16 +56,16 @@ impl MusicApp {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::SURFACE_2)))
+            .hover(|style| style.bg(rgb(theme::SURFACE_2())))
             .child(icons::icon(
                 icons::HEART,
                 16.0,
                 if is_favorite {
-                    theme::ACCENT
+                    theme::ACCENT()
                 } else if current_track.is_some() {
-                    theme::TEXT_MUTED
+                    theme::TEXT_MUTED()
                 } else {
-                    theme::BORDER
+                    theme::BORDER()
                 },
             ))
             .on_click(cx.listener(|this, _event, _window, cx| {
@@ -78,7 +78,14 @@ impl MusicApp {
             .flex()
             .items_center()
             .gap(px(12.))
-            .child(img(self.logo.clone()).size(px(54.)).flex_none())
+            .child(match current_track.and_then(|track| track.cover_art_id.as_deref()) {
+                Some(_) => self.cover_thumbnail(
+                    current_track.and_then(|track| track.cover_art_id.as_deref()),
+                    54.0,
+                    icons::ALBUM,
+                ),
+                None => img(self.logo.clone()).size(px(54.)).flex_none().into_any_element(),
+            })
             .child(
                 div()
                     .flex()
@@ -91,7 +98,7 @@ impl MusicApp {
                             .truncate()
                             .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::TEXT()))
                             .child(title),
                     )
                     .child(
@@ -112,20 +119,20 @@ impl MusicApp {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::SURFACE_2)))
-            .child(icons::icon(icons::PREV, 16.0, theme::TEXT_SECONDARY))
+            .hover(|style| style.bg(rgb(theme::SURFACE_2())))
+            .child(icons::icon(icons::PREV, 16.0, theme::TEXT_SECONDARY()))
             .on_click(cx.listener(|this, _event, _window, cx| this.play_relative(-1, cx)));
 
         let play_button = div()
             .id("player-toggle")
             .size(px(38.))
             .rounded_full()
-            .bg(rgb(theme::ACCENT))
+            .bg(rgb(theme::ACCENT()))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::ACCENT_HOVER)))
+            .hover(|style| style.bg(rgb(theme::ACCENT_HOVER())))
             .child(icons::icon(play_icon, 16.0, 0xFFFFFF))
             .on_click(cx.listener(|this, _event, _window, cx| this.toggle_play(cx)));
 
@@ -137,8 +144,8 @@ impl MusicApp {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::SURFACE_2)))
-            .child(icons::icon(icons::NEXT, 16.0, theme::TEXT_SECONDARY))
+            .hover(|style| style.bg(rgb(theme::SURFACE_2())))
+            .child(icons::icon(icons::NEXT, 16.0, theme::TEXT_SECONDARY()))
             .on_click(cx.listener(|this, _event, _window, cx| this.play_relative(1, cx)));
 
         let controls = div()
@@ -181,14 +188,14 @@ impl MusicApp {
                     .w_full()
                     .h(px(4.))
                     .rounded_full()
-                    .bg(rgb(theme::PROGRESS_TRACK))
+                    .bg(rgb(theme::PROGRESS_TRACK()))
                     .overflow_hidden()
                     .child(
                         div()
                             .h_full()
                             .w(relative(progress))
                             .rounded_full()
-                            .bg(rgb(theme::ACCENT)),
+                            .bg(rgb(theme::ACCENT())),
                     ),
             )
             .child(progress_canvas);
@@ -211,7 +218,7 @@ impl MusicApp {
                     .flex()
                     .justify_end()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child(format_position(state.position_secs)),
             )
             .child(progress_bar)
@@ -220,7 +227,7 @@ impl MusicApp {
                     .w(px(38.))
                     .flex_none()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child(duration_text),
             );
 
@@ -264,42 +271,100 @@ impl MusicApp {
                     .w_full()
                     .h(px(4.))
                     .rounded_full()
-                    .bg(rgb(theme::PROGRESS_TRACK))
+                    .bg(rgb(theme::PROGRESS_TRACK()))
                     .overflow_hidden()
                     .child(
                         div()
                             .h_full()
                             .w(relative(volume_progress))
                             .rounded_full()
-                            .bg(rgb(theme::TEXT_SECONDARY)),
+                            .bg(rgb(theme::TEXT_SECONDARY())),
                     ),
             )
             .child(volume_canvas);
 
+        let muted = self.muted_volume.is_some();
+        let mute_button = div()
+            .id("player-mute")
+            .size(px(26.))
+            .flex_none()
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::SURFACE_2())))
+            .child(icons::icon(
+                icons::VOLUME,
+                16.0,
+                if muted {
+                    theme::ACCENT()
+                } else {
+                    theme::TEXT_MUTED()
+                },
+            ))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.toggle_mute(cx);
+            }));
+
+        let lyrics_button = div()
+            .id("player-lyrics")
+            .px(px(7.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .text_size(px(11.))
+            .cursor_pointer()
+            .text_color(rgb(if self.lyrics_visible {
+                theme::ACCENT_SOFT()
+            } else {
+                theme::TEXT_SECONDARY()
+            }))
+            .hover(|style| style.bg(rgb(theme::SURFACE_2())).text_color(rgb(theme::TEXT())))
+            .child("歌词")
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.toggle_lyrics(cx);
+            }));
+
+        let mini_button = div()
+            .id("player-mini")
+            .px(px(7.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .text_size(px(11.))
+            .text_color(rgb(theme::TEXT_SECONDARY()))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::SURFACE_2())).text_color(rgb(theme::TEXT())))
+            .child("迷你")
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.toggle_mini_mode(window, cx);
+            }));
+
         let right = div()
-            .w(px(220.))
+            .w(px(300.))
             .flex_none()
             .flex()
             .items_center()
             .justify_end()
-            .gap(px(10.))
-            .child(icons::icon(icons::VOLUME, 16.0, theme::TEXT_MUTED))
+            .gap(px(6.))
+            .child(mute_button)
             .child(volume_bar)
             .child(
                 div()
-                    .w(px(34.))
+                    .w(px(32.))
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child(format!("{:.0}%", state.volume)),
-            );
+            )
+            .child(lyrics_button)
+            .child(mini_button);
 
         div()
             .h(px(92.))
             .w_full()
             .flex_none()
-            .bg(rgb(theme::PLAYER_BAR))
+            .bg(rgb(theme::PLAYER_BAR()))
             .border_t_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::BORDER()))
             .px(px(24.))
             .flex()
             .items_center()
@@ -310,7 +375,11 @@ impl MusicApp {
             .into_any_element()
     }
 
-    fn seek_from_progress_click(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    pub(super) fn seek_from_progress_click(
+        &mut self,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
         let Some(bounds) = self.progress_bounds.borrow().clone() else {
             return;
         };

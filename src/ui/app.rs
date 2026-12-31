@@ -7,29 +7,33 @@
 //! - `settings.rs` / `settings_form.rs`：Navidrome 设置、测试连接与同步
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, FocusHandle, Image, ImageFormat, IntoElement, Pixels, Render, Subscription,
-    Window, div, prelude::*, px, rgb,
+    Bounds, Context, FocusHandle, Image, ImageFormat, IntoElement, Keystroke, Pixels, Render,
+    ScrollStrategy, Subscription, UniformListScrollHandle, Window, WindowAppearance, div,
+    prelude::*, px, rgb,
 };
 
 use crate::{
     core::{
-        config::{self, AppConfig},
+        config::{self, AppConfig, ThemePreference},
         credential::CredentialStore,
         demo,
         library::{self, LibraryCache, LibraryStats},
         log,
+        lyrics::Lyrics,
         models::{Album, Artist, Playlist, SourceKind, Track},
         navidrome::{NavidromeClient, ServerInfo},
         queue_store::QueueSnapshot,
         sync::{SyncProgress, SyncSummary},
     },
+    platform::{self, TrayCommand},
     player::{
         MpvEngine, PlayQueue, PlaybackEngine, UnavailableEngine, resolve_track_uri,
     },
@@ -37,7 +41,10 @@ use crate::{
 
 use super::{icons, theme};
 
+mod cover_ui;
 mod list_views;
+mod lyrics_panel;
+mod mini_player;
 mod player_bar;
 mod search_box;
 mod settings;
@@ -149,6 +156,25 @@ pub(super) enum WorkerEvent {
         desired: bool,
         result: Result<(), String>,
     },
+    /// 封面下载完成：cover_id 与缓存后的本地文件路径（失败为中文原因）。
+    CoverReady {
+        cover_id: String,
+        result: Result<PathBuf, String>,
+    },
+    /// 歌词拉取完成：track_id 与 LRC 文本（None 表示无歌词）。
+    LyricsLoaded {
+        track_id: String,
+        result: Result<Option<String>, String>,
+    },
+}
+
+#[derive(Debug, Default)]
+pub(super) struct CoverState {
+    pub paths: HashMap<String, PathBuf>,
+    pub failed: HashSet<String>,
+    pub queue: std::collections::VecDeque<String>,
+    pub queued: HashSet<String>,
+    pub in_flight: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,16 +247,43 @@ pub struct MusicApp {
     cursor_blink_at: Instant,
     worker_tx: Sender<WorkerEvent>,
     worker_rx: Receiver<WorkerEvent>,
-    /// 全局 Ctrl+K 聚焦搜索框的按键拦截器（随 MusicApp 存活）。
+    /// 全局 Ctrl+K 聚焦搜索框等快捷键的按键拦截器（随 MusicApp 存活）。
     _search_shortcut: Subscription,
+    /// 当前系统外观（用于「跟随系统」主题）。
+    system_light: bool,
+    _appearance_sub: Option<Subscription>,
+    _bounds_sub: Option<Subscription>,
+    /// 封面缓存状态（懒加载 + 有限并发下载）。
+    cover_state: RefCell<CoverState>,
+    /// 歌词面板状态。
+    lyrics: Option<Lyrics>,
+    lyrics_track_id: Option<String>,
+    lyrics_loading: bool,
+    lyrics_visible: bool,
+    lyrics_current_line: Option<usize>,
+    lyrics_scroll: UniformListScrollHandle,
+    /// 迷你模式与普通窗口尺寸记忆。
+    mini_mode: bool,
+    normal_window_size: (f32, f32),
+    setting_min_size: bool,
+    /// 系统托盘命令接收端。
+    tray_rx: Option<Receiver<TrayCommand>>,
+    /// 静音前音量（用于恢复）。
+    muted_volume: Option<f64>,
 }
 
 impl MusicApp {
-    pub fn new(cx: &mut Context<Self>, config: AppConfig) -> Self {
+    pub fn new(cx: &mut Context<Self>, config: AppConfig, system_light: bool) -> Self {
         let logo = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             icons::LOGO_PNG.to_vec(),
         ));
+        let initial_light = match config.theme {
+            ThemePreference::Dark => false,
+            ThemePreference::Light => true,
+            ThemePreference::System => system_light,
+        };
+        theme::set_light(initial_light);
 
         let db_path = config::library_db_path();
         let (cached_tracks, library_stats) = match library::load_cached_library(&db_path) {
@@ -310,17 +363,21 @@ impl MusicApp {
         let search_focus = cx.focus_handle();
         let weak_self = cx.weak_entity();
         let search_shortcut = cx.intercept_keystrokes(move |event, window, cx| {
-            let keystroke = &event.keystroke;
-            if keystroke.modifiers.control
-                && !keystroke.modifiers.alt
-                && keystroke.key.eq_ignore_ascii_case("k")
-            {
-                let _ = weak_self.update(cx, |app, cx| {
-                    app.focus_search(window, cx);
-                });
+            let keystroke = event.keystroke.clone();
+            let handled = weak_self
+                .update(cx, |app, cx| {
+                    app.handle_global_shortcut(&keystroke, window, cx)
+                })
+                .unwrap_or(false);
+            if handled {
                 cx.stop_propagation();
             }
         });
+        let default_window_size = (
+            config.window.width.max(1024.0),
+            config.window.height.max(660.0),
+        );
+        let tray_rx = platform::start_tray().map(|service| service.commands);
 
         let mut app = Self {
             config,
@@ -357,6 +414,21 @@ impl MusicApp {
             worker_tx,
             worker_rx,
             _search_shortcut: search_shortcut,
+            system_light,
+            _appearance_sub: None,
+            _bounds_sub: None,
+            cover_state: RefCell::new(CoverState::default()),
+            lyrics: None,
+            lyrics_track_id: None,
+            lyrics_loading: false,
+            lyrics_visible: false,
+            lyrics_current_line: None,
+            lyrics_scroll: UniformListScrollHandle::new(),
+            mini_mode: false,
+            normal_window_size: default_window_size,
+            setting_min_size: false,
+            tray_rx,
+            muted_volume: None,
         };
         app.start_ticker(cx);
         // 配置已完整且密码已保存、但没有本地缓存时，后台自动同步一次。
@@ -364,6 +436,225 @@ impl MusicApp {
             app.start_auto_sync(cx);
         }
         app
+    }
+
+    /// 窗口创建后挂接系统外观/窗口尺寸观察器，并立即套用配置主题。
+    pub(crate) fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.system_light = matches!(window.appearance(), WindowAppearance::Light);
+        self.apply_theme(cx);
+        let weak = cx.weak_entity();
+        let appearance_sub = window.observe_window_appearance(move |window, cx| {
+            let light = matches!(window.appearance(), WindowAppearance::Light);
+            let _ = weak.update(cx, |app, cx| {
+                app.system_light = light;
+                if app.config.theme == ThemePreference::System {
+                    app.apply_theme(cx);
+                }
+            });
+        });
+        self._appearance_sub = Some(appearance_sub);
+
+        let bounds_sub = cx.observe_window_bounds(window, move |app, window, _cx| {
+            app.handle_window_bounds(window);
+        });
+        self._bounds_sub = Some(bounds_sub);
+    }
+
+    fn resolve_light(&self) -> bool {
+        match self.config.theme {
+            ThemePreference::Dark => false,
+            ThemePreference::Light => true,
+            ThemePreference::System => self.system_light,
+        }
+    }
+
+    fn apply_theme(&mut self, cx: &mut Context<Self>) {
+        let light = self.resolve_light();
+        theme::set_light(light);
+        crate::apply_titlebar_theme();
+        cx.notify();
+    }
+
+    pub(super) fn set_theme_preference(
+        &mut self,
+        preference: ThemePreference,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.theme == preference {
+            return;
+        }
+        self.config.theme = preference;
+        if let Err(error) = self.config.save_to(&config::config_path()) {
+            log::warn(format!("保存主题配置失败：{error:#}"));
+        }
+        log::info(format!("切换主题：{}", theme_preference_label(preference)));
+        self.apply_theme(cx);
+    }
+
+    /// 处理窗口尺寸变化：普通模式保持最小 1024×660，迷你模式允许紧凑尺寸。
+    fn handle_window_bounds(&mut self, window: &mut Window) {
+        if self.mini_mode || self.setting_min_size {
+            return;
+        }
+        let bounds = window.window_bounds().get_bounds();
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        if width < 1023.5 || height < 659.5 {
+            self.setting_min_size = true;
+            let target_w = width.max(1024.0);
+            let target_h = height.max(660.0);
+            window.resize(gpui::size(px(target_w), px(target_h)));
+            self.setting_min_size = false;
+            return;
+        }
+        self.normal_window_size = (width, height);
+    }
+
+    /// 全局快捷键：Ctrl+K 搜索；非输入状态支持空格播放暂停、Ctrl+方向键切歌/音量、
+    /// Ctrl+L 歌词、Ctrl+Shift+M 迷你模式、M 静音。
+    pub(super) fn handle_global_shortcut(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = keystroke.modifiers;
+        let key = keystroke.key.to_ascii_lowercase();
+        let control = modifiers.control;
+        let alt = modifiers.alt;
+        let shift = modifiers.shift;
+
+        // Ctrl+K 在任意状态下都能跳到搜索框。
+        if control && !alt && !shift && key == "k" {
+            self.focus_search(window, cx);
+            return true;
+        }
+        // Ctrl+L（歌词）与 Ctrl+Shift+M（迷你模式）不参与文本编辑，输入框聚焦时也生效。
+        if control && !alt {
+            if !shift && key == "l" {
+                self.toggle_lyrics(cx);
+                return true;
+            }
+            if shift && key == "m" {
+                self.toggle_mini_mode(window, cx);
+                return true;
+            }
+        }
+
+        // 正在输入搜索框/设置表单时不拦截普通字符和空格。
+        if self.search_focused || self.settings_form.focused.is_some() {
+            return false;
+        }
+
+        if control && !alt {
+            match key.as_str() {
+                "left" => {
+                    self.play_relative(-1, cx);
+                    return true;
+                }
+                "right" => {
+                    self.play_relative(1, cx);
+                    return true;
+                }
+                "up" => {
+                    self.adjust_volume(5.0, cx);
+                    return true;
+                }
+                "down" => {
+                    self.adjust_volume(-5.0, cx);
+                    return true;
+                }
+                "l" if !shift => {
+                    self.toggle_lyrics(cx);
+                    return true;
+                }
+                "m" if shift => {
+                    self.toggle_mini_mode(window, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if !control && !alt && !shift {
+            match key.as_str() {
+                "space" => {
+                    self.toggle_play(cx);
+                    return true;
+                }
+                "m" => {
+                    self.toggle_mute(cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn handle_tray_command(&mut self, command: TrayCommand, cx: &mut Context<Self>) {
+        match command {
+            TrayCommand::TogglePlay => self.toggle_play(cx),
+            TrayCommand::Previous => self.play_relative(-1, cx),
+            TrayCommand::Next => self.play_relative(1, cx),
+            TrayCommand::Quit => {
+                log::info("从系统托盘退出 Music One");
+                self.save_queue();
+                cx.quit();
+            }
+        }
+    }
+
+    pub(super) fn toggle_lyrics(&mut self, cx: &mut Context<Self>) {
+        self.lyrics_visible = !self.lyrics_visible;
+        log::info(if self.lyrics_visible {
+            "显示歌词面板"
+        } else {
+            "隐藏歌词面板"
+        });
+        cx.notify();
+    }
+
+    pub(super) fn toggle_mini_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mini_mode {
+            self.mini_mode = false;
+            platform::set_always_on_top(false);
+            let (width, height) = self.normal_window_size;
+            window.resize(gpui::size(px(width.max(1024.0)), px(height.max(660.0))));
+            log::info("退出迷你模式");
+        } else {
+            let bounds = window.window_bounds().get_bounds();
+            let width = bounds.size.width.as_f32();
+            let height = bounds.size.height.as_f32();
+            if width >= 1024.0 && height >= 660.0 {
+                self.normal_window_size = (width, height);
+            }
+            self.mini_mode = true;
+            platform::set_always_on_top(true);
+            window.resize(gpui::size(px(420.0), px(150.0)));
+            log::info("进入迷你模式");
+        }
+        cx.notify();
+    }
+
+    fn adjust_volume(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.muted_volume = None;
+        let current = self.engine.state().volume;
+        let next = (current + delta).clamp(0.0, 100.0);
+        self.set_volume(next, cx);
+    }
+
+    pub(super) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if let Some(previous) = self.muted_volume.take() {
+            self.engine.set_volume(previous);
+            log::info(format!("取消静音：音量 {previous:.0}%"));
+        } else {
+            let current = self.engine.state().volume;
+            self.muted_volume = Some(current);
+            self.engine.set_volume(0.0);
+            log::info("静音");
+        }
+        cx.notify();
     }
 
     /// 约 120ms 刷新一次播放状态与后台同步事件。
@@ -396,6 +687,17 @@ impl MusicApp {
                             | Err(mpsc::TryRecvError::Disconnected) => break,
                         }
                     }
+                    let mut tray_commands = Vec::new();
+                    if let Some(rx) = &app.tray_rx {
+                        while let Ok(command) = rx.try_recv() {
+                            tray_commands.push(command);
+                        }
+                    }
+                    for command in tray_commands {
+                        had_events = true;
+                        app.handle_tray_command(command, cx);
+                    }
+                    app.update_lyrics_highlight();
                     if was_playing || ended || app.engine.state().playing || had_events {
                         cx.notify();
                     }
@@ -410,6 +712,103 @@ impl MusicApp {
             }
         })
         .detach();
+    }
+
+    /// 随播放进度更新歌词高亮行并滚动到该行。
+    fn update_lyrics_highlight(&mut self) {
+        let Some(lyrics) = self.lyrics.as_ref() else {
+            if self.lyrics_current_line.is_some() {
+                self.lyrics_current_line = None;
+            }
+            return;
+        };
+        if !lyrics.synced {
+            return;
+        }
+        let position_ms = (self.engine.state().position_secs.max(0.0) * 1000.0) as u64;
+        let next = lyrics.current_line(position_ms);
+        if next != self.lyrics_current_line {
+            self.lyrics_current_line = next;
+            if let Some(index) = next {
+                self.lyrics_scroll
+                    .scroll_to_item(index, ScrollStrategy::Center);
+            }
+        }
+    }
+
+    /// 切换歌曲时加载歌词：先读本地缓存 `.lrc`，没有则后台请求 OpenSubsonic 歌词并写缓存。
+    pub(super) fn load_lyrics_for(&mut self, track: &Track, cx: &mut Context<Self>) {
+        self.lyrics = None;
+        self.lyrics_current_line = None;
+        self.lyrics_track_id = Some(track.id.clone());
+        self.lyrics_loading = false;
+        if self.tracks_are_demo || !matches!(track.source, SourceKind::Navidrome) {
+            cx.notify();
+            return;
+        }
+        let path = config::lyrics_dir().join(format!(
+            "{}.lrc",
+            crate::core::lyrics::cache_key(&track.id)
+        ));
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(parsed) = Lyrics::parse_lrc(&text) {
+                self.lyrics = Some(parsed);
+                cx.notify();
+                return;
+            }
+        }
+        let Some((url, username, password)) = self.navidrome_credentials() else {
+            cx.notify();
+            return;
+        };
+        self.lyrics_loading = true;
+        let tx = self.worker_tx.clone();
+        let song_id = track.id.clone();
+        let track_id = track.id.clone();
+        std::thread::spawn(move || {
+            let result = match NavidromeClient::new(&url, &username, &password) {
+                Ok(client) => client.get_lyrics_text(&song_id).map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = tx.send(WorkerEvent::LyricsLoaded { track_id, result });
+        });
+        cx.notify();
+    }
+
+    fn handle_lyrics_loaded(
+        &mut self,
+        track_id: String,
+        result: Result<Option<String>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lyrics_track_id.as_deref() != Some(track_id.as_str()) {
+            return;
+        }
+        self.lyrics_loading = false;
+        match result {
+            Ok(Some(text)) => {
+                if let Some(parsed) = Lyrics::parse_lrc(&text) {
+                    let dir = config::lyrics_dir();
+                    if std::fs::create_dir_all(&dir).is_ok() {
+                        let path = dir.join(format!(
+                            "{}.lrc",
+                            crate::core::lyrics::cache_key(&track_id)
+                        ));
+                        let _ = std::fs::write(&path, parsed.to_lrc());
+                    }
+                    log::info(format!("歌词已加载：{} 行", parsed.lines.len()));
+                    self.lyrics = Some(parsed);
+                    self.lyrics_current_line = None;
+                }
+            }
+            Ok(None) => {
+                log::info("当前歌曲没有可用歌词");
+            }
+            Err(error) => {
+                log::warn(format!("获取歌词失败：{error}"));
+            }
+        }
+        cx.notify();
     }
 
     /// 重置光标闪烁计时并立即显示光标（聚焦、点击、按键、文本变化时调用）。
@@ -675,6 +1074,12 @@ impl MusicApp {
 
     /// 加载并播放 `tracks[index]`：先解析带认证的音频流地址或本地文件路径，再交给 libmpv。
     pub(super) fn play_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        // 点歌后退出输入状态，避免空格 / M 等全局快捷键继续被输入框吞掉。
+        if self.search_focused || self.settings_form.focused.is_some() {
+            self.search_box.blur();
+            self.search_focused = false;
+            self.settings_form.blur();
+        }
         let Some(track) = self.tracks.get(index).cloned() else {
             return;
         };
@@ -703,6 +1108,7 @@ impl MusicApp {
         self.scrobble_sent_for = None;
         self.spawn_scrobble(&track, false);
         self.save_queue();
+        self.load_lyrics_for(&track, cx);
         log::info(format!("开始播放：{} - {}", track.artist, track.title));
         cx.notify();
     }
@@ -800,8 +1206,16 @@ impl MusicApp {
 impl Render for MusicApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.engine.state().clone();
+        if self.mini_mode {
+            return self.render_mini_player(cx, &state);
+        }
         let sidebar = self.render_sidebar(cx);
         let main = self.render_main(cx);
+        let lyrics_panel = if self.lyrics_visible {
+            Some(self.render_lyrics_panel(cx))
+        } else {
+            None
+        };
         let player_bar = self.render_player_bar(cx, &state);
 
         div()
@@ -809,8 +1223,8 @@ impl Render for MusicApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme::BG))
-            .text_color(rgb(theme::TEXT))
+            .bg(rgb(theme::BG()))
+            .text_color(rgb(theme::TEXT()))
             .font_family("Microsoft YaHei")
             .child(
                 div()
@@ -819,8 +1233,18 @@ impl Render for MusicApp {
                     .flex_1()
                     .min_h(px(0.))
                     .child(sidebar)
-                    .child(main),
+                    .child(main)
+                    .children(lyrics_panel),
             )
             .child(player_bar)
+            .into_any_element()
+    }
+}
+
+fn theme_preference_label(preference: ThemePreference) -> &'static str {
+    match preference {
+        ThemePreference::Dark => "深色",
+        ThemePreference::Light => "浅色",
+        ThemePreference::System => "跟随系统",
     }
 }

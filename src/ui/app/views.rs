@@ -69,7 +69,7 @@ impl MusicApp {
             .items_center()
             .justify_between()
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::BORDER_SOFT()))
             .child(
                 div()
                     .flex()
@@ -80,13 +80,13 @@ impl MusicApp {
                         div()
                             .text_size(px(21.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::TEXT()))
                             .child(title),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::TEXT_MUTED()))
                             .truncate()
                             .child(subtitle),
                     ),
@@ -123,7 +123,7 @@ impl MusicApp {
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .bg(rgb(theme::BG))
+            .bg(rgb(theme::BG()))
             .child(topbar)
             .child(content)
             .into_any_element()
@@ -141,14 +141,14 @@ impl MusicApp {
                 .px(px(6.))
                 .h(px(20.))
                 .rounded_md()
-                .bg(rgb(theme::KEYCAP_BG))
+                .bg(rgb(theme::KEYCAP_BG()))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::SURFACE_2)))
+                .hover(|style| style.bg(rgb(theme::SURFACE_2())))
                 .text_size(px(11.))
-                .text_color(rgb(theme::TEXT_SECONDARY))
+                .text_color(rgb(theme::TEXT_SECONDARY()))
                 .child("×")
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.clear_search();
@@ -164,12 +164,12 @@ impl MusicApp {
                 .px(px(6.))
                 .h(px(20.))
                 .rounded_md()
-                .bg(rgb(theme::KEYCAP_BG))
+                .bg(rgb(theme::KEYCAP_BG()))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(10.))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::TEXT_MUTED()))
                 .child("Ctrl K")
                 .into_any_element()
         };
@@ -182,12 +182,12 @@ impl MusicApp {
             .flex_none()
             .px(px(12.))
             .rounded_full()
-            .bg(rgb(theme::SURFACE))
+            .bg(rgb(theme::SURFACE()))
             .border_1()
             .border_color(rgb(if focused {
-                theme::ACCENT
+                theme::ACCENT()
             } else {
-                theme::BORDER
+                theme::BORDER()
             }))
             .flex()
             .items_center()
@@ -206,9 +206,9 @@ impl MusicApp {
                 icons::SEARCH,
                 15.0,
                 if focused {
-                    theme::TEXT_SECONDARY
+                    theme::TEXT_SECONDARY()
                 } else {
-                    theme::TEXT_MUTED
+                    theme::TEXT_MUTED()
                 },
             ))
             .child(
@@ -371,9 +371,9 @@ impl MusicApp {
             .items_center()
             .gap(px(12.))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::BORDER()))
             .text_size(px(11.5))
-            .text_color(rgb(theme::TEXT_MUTED))
+            .text_color(rgb(theme::TEXT_MUTED()))
             .child(div().w(px(30.)).child("#"))
             .child(div().flex_1().child("歌曲"))
             .child(div().w(px(160.)).child("艺术家"))
@@ -394,11 +394,11 @@ impl MusicApp {
                     let row_entity = entity.clone();
 
                     let index_cell = if is_current {
-                        icons::icon(icons::SONGS, 14.0, theme::ACCENT_SOFT).into_any_element()
+                        icons::icon(icons::SONGS, 14.0, theme::ACCENT_SOFT()).into_any_element()
                     } else {
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::TEXT_MUTED()))
                             .child(format!("{:02}", index + 1))
                             .into_any_element()
                     };
@@ -415,15 +415,15 @@ impl MusicApp {
                             .gap(px(12.))
                             .cursor_pointer()
                             .bg(rgb(if is_current {
-                                theme::ROW_ACTIVE
+                                theme::ROW_ACTIVE()
                             } else {
-                                theme::BG
+                                theme::BG()
                             }))
                             .hover(move |style| {
                                 style.bg(rgb(if is_current {
-                                    theme::ROW_ACTIVE
+                                    theme::ROW_ACTIVE()
                                 } else {
-                                    theme::ROW_HOVER
+                                    theme::ROW_HOVER()
                                 }))
                             })
                             .on_click(move |_event, _window, cx| {
@@ -447,21 +447,11 @@ impl MusicApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
-                                    .child(
-                                        div()
-                                            .size(px(28.))
-                                            .flex_none()
-                                            .rounded_lg()
-                                            .bg(rgb(theme::COVER_BG))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icons::icon(
-                                                icons::SONGS,
-                                                14.0,
-                                                theme::ACCENT_SOFT,
-                                            )),
-                                    )
+                                    .child(this.cover_thumbnail(
+                                        track.cover_art_id.as_deref(),
+                                        28.0,
+                                        icons::SONGS,
+                                    ))
                                     .child(
                                         div()
                                             .flex_1()
@@ -469,9 +459,9 @@ impl MusicApp {
                                             .truncate()
                                             .text_size(px(13.5))
                                             .text_color(rgb(if is_current {
-                                                theme::ACCENT_SOFT
+                                                theme::ACCENT_SOFT()
                                             } else {
-                                                theme::TEXT
+                                                theme::TEXT()
                                             }))
                                             .child(track.title.clone()),
                                     ),
@@ -482,7 +472,7 @@ impl MusicApp {
                                     .flex_none()
                                     .truncate()
                                     .text_size(px(12.5))
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .text_color(rgb(theme::TEXT_SECONDARY()))
                                     .child(track.artist.clone()),
                             )
                             .child(
@@ -491,7 +481,7 @@ impl MusicApp {
                                     .flex_none()
                                     .truncate()
                                     .text_size(px(12.5))
-                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .text_color(rgb(theme::TEXT_MUTED()))
                                     .child(track.album.clone()),
                             )
                             .child(
@@ -501,7 +491,7 @@ impl MusicApp {
                                     .flex()
                                     .justify_end()
                                     .text_size(px(12.))
-                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .text_color(rgb(theme::TEXT_MUTED()))
                                     .child(track.duration_text()),
                             ),
                     );

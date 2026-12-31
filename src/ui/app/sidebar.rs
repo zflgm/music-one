@@ -23,13 +23,13 @@ impl MusicApp {
                         div()
                             .text_size(px(16.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::TEXT()))
                             .child("Music One"),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::TEXT_MUTED()))
                             .child("轻量桌面音乐客户端"),
                     ),
             );
@@ -44,7 +44,7 @@ impl MusicApp {
                 "界面预览".to_string(),
                 format!("{} 首模拟歌曲", self.tracks.len()),
                 "Batch 1 预览数据".to_string(),
-                theme::ACCENT,
+                theme::ACCENT(),
             )
         } else {
             let sync_line = self
@@ -56,7 +56,7 @@ impl MusicApp {
                 "Navidrome 曲库".to_string(),
                 format!("{} 首歌曲", self.tracks.len()),
                 sync_line,
-                theme::SUCCESS,
+                theme::SUCCESS(),
             )
         };
 
@@ -65,9 +65,9 @@ impl MusicApp {
             .px(px(12.))
             .py(px(10.))
             .rounded_lg()
-            .bg(rgb(theme::SURFACE))
+            .bg(rgb(theme::SURFACE()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::BORDER()))
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -81,7 +81,7 @@ impl MusicApp {
                         div()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .text_color(rgb(theme::TEXT_SECONDARY()))
                             .child(status_title),
                     ),
             )
@@ -89,14 +89,14 @@ impl MusicApp {
                 div()
                     .text_size(px(10.5))
                     .line_height(px(15.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child(line1),
             )
             .child(
                 div()
                     .text_size(px(10.5))
                     .line_height(px(15.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .truncate()
                     .child(line2),
             );
@@ -107,9 +107,9 @@ impl MusicApp {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(rgb(theme::SIDEBAR))
+            .bg(rgb(theme::SIDEBAR()))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::BORDER()))
             .px(px(12.))
             .pt(px(18.))
             .pb(px(14.))
@@ -136,24 +136,24 @@ impl MusicApp {
             .rounded_lg()
             .cursor_pointer()
             .bg(rgb(if active {
-                theme::NAV_ACTIVE
+                theme::NAV_ACTIVE()
             } else {
-                theme::SIDEBAR
+                theme::SIDEBAR()
             }))
             .hover(move |style| {
                 style.bg(rgb(if active {
-                    theme::NAV_ACTIVE
+                    theme::NAV_ACTIVE()
                 } else {
-                    theme::ROW_HOVER
+                    theme::ROW_HOVER()
                 }))
             })
             .child(icons::icon(
                 view.icon(),
                 18.0,
                 if active {
-                    theme::ACCENT_SOFT
+                    theme::ACCENT_SOFT()
                 } else {
-                    theme::TEXT_MUTED
+                    theme::TEXT_MUTED()
                 },
             ))
             .child(
@@ -166,9 +166,9 @@ impl MusicApp {
                         FontWeight::NORMAL
                     })
                     .text_color(rgb(if active {
-                        theme::TEXT
+                        theme::TEXT()
                     } else {
-                        theme::TEXT_SECONDARY
+                        theme::TEXT_SECONDARY()
                     }))
                     .child(view.title()),
             );
@@ -179,12 +179,12 @@ impl MusicApp {
                     .h(px(18.))
                     .px(px(7.))
                     .rounded_full()
-                    .bg(rgb(theme::ACCENT_DIM))
+                    .bg(rgb(theme::ACCENT_DIM()))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(10.5))
-                    .text_color(rgb(theme::ACCENT_SOFT))
+                    .text_color(rgb(theme::ACCENT_SOFT()))
                     .child(self.tracks.len().to_string()),
             );
         }
@@ -200,6 +200,6 @@ fn section_label(text: &'static str) -> Div {
         .pt(px(18.))
         .pb(px(6.))
         .text_size(px(11.))
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::TEXT_MUTED()))
         .child(text)
 }

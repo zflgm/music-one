@@ -312,6 +312,111 @@ impl NavidromeClient {
         Ok(())
     }
 
+    /// 拉取封面图片（Subsonic `getCoverArt`），可指定服务端缩放尺寸。
+    pub fn get_cover_art(&self, cover_id: &str, size: u32) -> Result<CoverArt> {
+        let size_text = size.to_string();
+        let url = self.build_url_with_format(
+            "getCoverArt",
+            &[("id", cover_id), ("size", size_text.as_str())],
+            false,
+        );
+        let response = self.agent.get(&url).call().map_err(map_ureq_error)?;
+        let content_type = response
+            .header("Content-Type")
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        response
+            .into_reader()
+            .take((crate::core::covers::MAX_COVER_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                NavidromeError::new(
+                    NavidromeErrorKind::Network,
+                    format!("读取封面数据失败：{error}"),
+                )
+            })?;
+        if bytes.is_empty() {
+            return Err(NavidromeError::new(
+                NavidromeErrorKind::Parse,
+                "服务器返回了空封面",
+            ));
+        }
+        if bytes.len() > crate::core::covers::MAX_COVER_BYTES {
+            return Err(NavidromeError::new(
+                NavidromeErrorKind::Parse,
+                "服务器返回的封面文件过大",
+            ));
+        }
+        Ok(CoverArt {
+            bytes,
+            content_type,
+        })
+    }
+
+    /// 拉取 OpenSubsonic 歌词（`getLyricsBySongId`），统一转成 LRC 文本；无歌词返回 None。
+    pub fn get_lyrics_text(&self, song_id: &str) -> Result<Option<String>> {
+        let response = match self.request("getLyricsBySongId", &[("id", song_id)]) {
+            Ok(response) => response,
+            Err(error) => {
+                // 服务器不支持该 OpenSubsonic 接口时按“无歌词”处理，不打扰播放。
+                if error.kind == NavidromeErrorKind::Api {
+                    crate::core::log::info(format!(
+                        "歌词接口不可用或歌曲无歌词（按无歌词处理）：{}",
+                        error.message
+                    ));
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+        };
+        let structured = response
+            .lyrics_list
+            .and_then(|list| list.structured_lyrics)
+            .unwrap_or_default();
+        crate::core::log::info(format!("歌词接口返回：structuredLyrics 数量 {}", structured.len()));
+        if structured.is_empty() {
+            return Ok(None);
+        }
+        let chosen = structured
+            .iter()
+            .find(|entry| entry.synced == Some(true) && entry.line.as_ref().is_some_and(|l| !l.is_empty()))
+            .or_else(|| {
+                structured
+                    .iter()
+                    .find(|entry| entry.line.as_ref().is_some_and(|l| !l.is_empty()) || entry.value.is_some())
+            })
+            .or_else(|| structured.first());
+        let Some(entry) = chosen else {
+            return Ok(None);
+        };
+        let mut out = String::new();
+        if let Some(lines) = entry.line.as_ref() {
+            for line in lines {
+                let value = line.value.clone().unwrap_or_default();
+                if let Some(start) = line.start {
+                    let minutes = start / 60_000;
+                    let seconds = (start % 60_000) / 1000;
+                    let centis = (start % 1000) / 10;
+                    use std::fmt::Write;
+                    let _ = writeln!(out, "[{minutes:02}:{seconds:02}.{centis:02}]{value}");
+                } else {
+                    out.push_str(&value);
+                    out.push('\n');
+                }
+            }
+        } else if let Some(value) = entry.value.as_ref() {
+            out.push_str(value);
+        }
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(out))
+        }
+    }
+
     fn build_url(&self, endpoint: &str, extra: &[(&str, &str)]) -> String {
         self.build_url_with_format(endpoint, extra, true)
     }
@@ -582,6 +687,38 @@ struct SubsonicResponse {
     playlist: Option<PlaylistJson>,
     #[serde(rename = "starred2", default)]
     starred2: Option<Starred2Json>,
+    #[serde(rename = "lyricsList", default)]
+    lyrics_list: Option<LyricsListJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverArt {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LyricsListJson {
+    #[serde(rename = "structuredLyrics", default)]
+    structured_lyrics: Option<Vec<StructuredLyricsJson>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StructuredLyricsJson {
+    #[serde(default)]
+    synced: Option<bool>,
+    #[serde(default)]
+    line: Option<Vec<LyricsLineJson>>,
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LyricsLineJson {
+    #[serde(default)]
+    start: Option<u64>,
+    #[serde(default)]
+    value: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

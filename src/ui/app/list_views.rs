@@ -27,9 +27,9 @@ impl MusicApp {
             .items_center()
             .gap(px(12.))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::BORDER()))
             .text_size(px(11.5))
-            .text_color(rgb(theme::TEXT_MUTED))
+            .text_color(rgb(theme::TEXT_MUTED()))
             .child(div().w(px(28.)).child("#"))
             .child(div().flex_1().child("歌曲"))
             .child(div().w(px(150.)).child("艺术家"))
@@ -67,11 +67,11 @@ impl MusicApp {
                     let heart_entity = entity.clone();
 
                     let index_cell = if is_current {
-                        icons::icon(icons::SONGS, 13.0, theme::ACCENT_SOFT).into_any_element()
+                        icons::icon(icons::SONGS, 13.0, theme::ACCENT_SOFT()).into_any_element()
                     } else {
                         div()
                             .text_size(px(11.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::TEXT_MUTED()))
                             .child(format!("{:02}", local_index + 1))
                             .into_any_element()
                     };
@@ -88,15 +88,15 @@ impl MusicApp {
                             .gap(px(12.))
                             .cursor_pointer()
                             .bg(rgb(if is_current {
-                                theme::ROW_ACTIVE
+                                theme::ROW_ACTIVE()
                             } else {
-                                theme::BG
+                                theme::BG()
                             }))
                             .hover(move |style| {
                                 style.bg(rgb(if is_current {
-                                    theme::ROW_ACTIVE
+                                    theme::ROW_ACTIVE()
                                 } else {
-                                    theme::ROW_HOVER
+                                    theme::ROW_HOVER()
                                 }))
                             })
                             .on_click(move |_event, _window, cx| {
@@ -125,14 +125,14 @@ impl MusicApp {
                                             .size(px(26.))
                                             .flex_none()
                                             .rounded_lg()
-                                            .bg(rgb(theme::COVER_BG))
+                                            .bg(rgb(theme::COVER_BG()))
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .child(icons::icon(
                                                 icons::SONGS,
                                                 13.0,
-                                                theme::ACCENT_SOFT,
+                                                theme::ACCENT_SOFT(),
                                             )),
                                     )
                                     .child(
@@ -142,9 +142,9 @@ impl MusicApp {
                                             .truncate()
                                             .text_size(px(13.5))
                                             .text_color(rgb(if is_current {
-                                                theme::ACCENT_SOFT
+                                                theme::ACCENT_SOFT()
                                             } else {
-                                                theme::TEXT
+                                                theme::TEXT()
                                             }))
                                             .child(track.title.clone()),
                                     ),
@@ -155,7 +155,7 @@ impl MusicApp {
                                     .flex_none()
                                     .truncate()
                                     .text_size(px(12.5))
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .text_color(rgb(theme::TEXT_SECONDARY()))
                                     .child(track.artist.clone()),
                             )
                             .child(
@@ -164,7 +164,7 @@ impl MusicApp {
                                     .flex_none()
                                     .truncate()
                                     .text_size(px(12.5))
-                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .text_color(rgb(theme::TEXT_MUTED()))
                                     .child(track.album.clone()),
                             )
                             .child(
@@ -174,7 +174,7 @@ impl MusicApp {
                                     .flex()
                                     .justify_end()
                                     .text_size(px(11.5))
-                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .text_color(rgb(theme::TEXT_MUTED()))
                                     .child(track.duration_text()),
                             )
                             .child(
@@ -188,7 +188,7 @@ impl MusicApp {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(theme::SURFACE_2)))
+                                    .hover(|style| style.bg(rgb(theme::SURFACE_2())))
                                     .on_click(move |_event, _window, cx| {
                                         heart_entity.update(cx, |this, cx| {
                                             this.toggle_favorite_at(global_index, cx);
@@ -199,9 +199,9 @@ impl MusicApp {
                                         icons::HEART,
                                         14.0,
                                         if is_favorite {
-                                            theme::ACCENT
+                                            theme::ACCENT()
                                         } else {
-                                            theme::TEXT_MUTED
+                                            theme::TEXT_MUTED()
                                         },
                                     )),
                             ),
@@ -228,26 +228,26 @@ impl MusicApp {
                 div()
                     .size(px(64.))
                     .rounded_xl()
-                    .bg(rgb(theme::SURFACE))
+                    .bg(rgb(theme::SURFACE()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::BORDER()))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icons::icon(icon, 26.0, theme::TEXT_MUTED)),
+                    .child(icons::icon(icon, 26.0, theme::TEXT_MUTED())),
             )
             .child(
                 div()
                     .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::TEXT()))
                     .child(title.to_string()),
             )
             .child(
                 div()
                     .text_size(px(12.))
                     .line_height(px(19.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .text_center()
                     .child(desc.to_string()),
             )
@@ -256,6 +256,7 @@ impl MusicApp {
 
     fn render_detail_header(
         &self,
+        cover_id: Option<&str>,
         title: String,
         subtitle: String,
         icon: &'static [u8],
@@ -276,27 +277,17 @@ impl MusicApp {
                     .px(px(11.))
                     .py(px(6.))
                     .rounded_lg()
-                    .bg(rgb(theme::SURFACE))
+                    .bg(rgb(theme::SURFACE()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::BORDER()))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::SURFACE_2)))
+                    .hover(|style| style.bg(rgb(theme::SURFACE_2())))
                     .text_size(px(12.))
-                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .text_color(rgb(theme::TEXT_SECONDARY()))
                     .child("← 返回")
                     .on_click(cx.listener(|this, _event, _window, cx| this.close_detail(cx))),
             )
-            .child(
-                div()
-                    .size(px(64.))
-                    .flex_none()
-                    .rounded_xl()
-                    .bg(rgb(theme::COVER_BG))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icons::icon(icon, 28.0, theme::ACCENT_SOFT)),
-            )
+            .child(self.cover_thumbnail(cover_id, 64.0, icon))
             .child(
                 div()
                     .flex()
@@ -308,14 +299,14 @@ impl MusicApp {
                         div()
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::TEXT()))
                             .truncate()
                             .child(title),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::TEXT_MUTED()))
                             .truncate()
                             .child(subtitle),
                     ),
@@ -327,8 +318,10 @@ impl MusicApp {
     }
 
     fn info_row(
+        &self,
         id_kind: &'static str,
         index: usize,
+        cover_id: Option<&str>,
         icon: &'static [u8],
         title: String,
         subtitle: String,
@@ -344,18 +337,8 @@ impl MusicApp {
             .items_center()
             .gap(px(12.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::ROW_HOVER)))
-            .child(
-                div()
-                    .size(px(36.))
-                    .flex_none()
-                    .rounded_lg()
-                    .bg(rgb(theme::COVER_BG))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icons::icon(icon, 17.0, theme::ACCENT_SOFT)),
-            )
+            .hover(|style| style.bg(rgb(theme::ROW_HOVER())))
+            .child(self.cover_thumbnail(cover_id, 36.0, icon))
             .child(
                 div()
                     .flex_1()
@@ -367,14 +350,14 @@ impl MusicApp {
                         div()
                             .truncate()
                             .text_size(px(13.5))
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::TEXT()))
                             .child(title),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_size(px(11.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::TEXT_MUTED()))
                             .child(subtitle),
                     ),
             )
@@ -382,7 +365,7 @@ impl MusicApp {
                 div()
                     .flex_none()
                     .text_size(px(11.5))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child(trailing),
             )
     }
@@ -425,9 +408,10 @@ impl MusicApp {
                         subtitle = format!("{subtitle} · {year}");
                     }
                     rows.push(
-                        Self::info_row(
+                        this.info_row(
                             "album-row",
                             index,
+                            album.cover_art_id.as_deref(),
                             icons::ALBUM,
                             album.name.clone(),
                             subtitle,
@@ -471,6 +455,7 @@ impl MusicApp {
         }
         subtitle = format!("{subtitle} · {} 首", indices.len());
         let header = self.render_detail_header(
+            album.cover_art_id.as_deref(),
             album.name.clone(),
             subtitle,
             icons::ALBUM,
@@ -523,9 +508,10 @@ impl MusicApp {
                     };
                     let row_entity = entity.clone();
                     rows.push(
-                        Self::info_row(
+                        this.info_row(
                             "artist-row",
                             index,
+                            None,
                             icons::ARTIST,
                             artist.name.clone(),
                             format!("{} 张专辑", artist.album_count),
@@ -583,13 +569,13 @@ impl MusicApp {
                     .px(px(10.))
                     .py(px(5.))
                     .rounded_full()
-                    .bg(rgb(theme::SURFACE))
+                    .bg(rgb(theme::SURFACE()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::BORDER()))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::SURFACE_2)))
+                    .hover(|style| style.bg(rgb(theme::SURFACE_2())))
                     .text_size(px(11.5))
-                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .text_color(rgb(theme::TEXT_SECONDARY()))
                     .child(album.name.clone())
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.open_detail(
@@ -604,12 +590,13 @@ impl MusicApp {
             album_chips = album_chips.child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child(format!("+{} 张专辑", album_indices.len() - 14)),
             );
         }
 
         let header = self.render_detail_header(
+            None,
             artist.name.clone(),
             format!("{} 张专辑 · {} 首歌曲", album_indices.len(), tracks.len()),
             icons::ARTIST,
@@ -631,7 +618,7 @@ impl MusicApp {
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::TEXT_MUTED()))
                             .child("专辑"),
                     )
                     .child(album_chips),
@@ -686,9 +673,10 @@ impl MusicApp {
                     };
                     let row_entity = entity.clone();
                     rows.push(
-                        Self::info_row(
+                        this.info_row(
                             "playlist-row",
                             index,
+                            None,
                             icons::PLAYLIST,
                             playlist.name.clone(),
                             format!("{} 首歌曲", playlist.song_count),
@@ -739,6 +727,7 @@ impl MusicApp {
             .filter_map(|track_id| lookup.get(track_id.as_str()).copied())
             .collect();
         let header = self.render_detail_header(
+            None,
             playlist.name.clone(),
             format!("{} 首歌曲 · 来自 Navidrome", indices.len()),
             icons::PLAYLIST,
@@ -821,9 +810,9 @@ impl MusicApp {
             .items_center()
             .justify_between()
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::BORDER()))
             .text_size(px(11.5))
-            .text_color(rgb(theme::TEXT_MUTED))
+            .text_color(rgb(theme::TEXT_MUTED()))
             .child(format!("队列共 {} 首", items.len()))
             .child(match current_position {
                 Some(position) => format!("正在播放第 {} 首", position + 1),
@@ -865,7 +854,7 @@ impl MusicApp {
                 div()
                     .pb(px(8.))
                     .text_size(px(12.5))
-                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .text_color(rgb(theme::TEXT_SECONDARY()))
                     .child(format!(
                         "搜索「{query}」：歌曲 {song_count} · 专辑 {album_count} · 艺术家 {artist_count}"
                     )),
@@ -882,7 +871,7 @@ impl MusicApp {
                         .px(px(28.))
                         .pt(px(16.))
                         .text_size(px(12.5))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::TEXT_MUTED()))
                         .child(format!("没有找到与「{query}」匹配的歌曲、专辑或艺术家")),
                 )
                 .into_any_element();
@@ -895,7 +884,7 @@ impl MusicApp {
                     .pt(px(6.))
                     .pb(px(2.))
                     .text_size(px(11.5))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child(if song_count > 30 {
                         format!("歌曲 · 共 {song_count} 首（显示前 30 首）")
                     } else {
@@ -920,40 +909,33 @@ impl MusicApp {
                         .items_center()
                         .gap(px(10.))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(theme::ROW_HOVER)))
+                        .hover(|style| style.bg(rgb(theme::ROW_HOVER())))
                         .on_click(move |_event, _window, cx| {
                             let indices = (*indices).clone();
                             row_entity.update(cx, |this, cx| {
                                 this.play_in_context(indices, global_index, cx);
                             });
                         })
-                        .child(
-                            div()
-                                .size(px(28.))
-                                .flex_none()
-                                .rounded_lg()
-                                .bg(rgb(theme::COVER_BG))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icons::icon(icons::SONGS, 13.0, theme::ACCENT_SOFT)),
-                        )
+                        .child(self.cover_thumbnail(
+                            track.cover_art_id.as_deref(),
+                            28.0,
+                            icons::SONGS,
+                        ))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
                                 .text_size(px(13.))
-                                .text_color(rgb(theme::TEXT))
-                                .child(track.title.clone()),
-                        )
+                                .text_color(rgb(theme::TEXT()))
+                                .child(track.title.clone()),                        )
                         .child(
                             div()
                                 .w(px(160.))
                                 .flex_none()
                                 .truncate()
                                 .text_size(px(12.))
-                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .text_color(rgb(theme::TEXT_SECONDARY()))
                                 .child(track.artist.clone()),
                         )
                         .child(
@@ -962,7 +944,7 @@ impl MusicApp {
                                 .flex_none()
                                 .truncate()
                                 .text_size(px(12.))
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::TEXT_MUTED()))
                                 .child(track.album.clone()),
                         )
                         .child(
@@ -970,7 +952,7 @@ impl MusicApp {
                                 .w(px(44.))
                                 .flex_none()
                                 .text_size(px(11.5))
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::TEXT_MUTED()))
                                 .child(track.duration_text()),
                         ),
                 );
@@ -983,7 +965,7 @@ impl MusicApp {
                     .pt(px(10.))
                     .pb(px(2.))
                     .text_size(px(11.5))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child(format!("专辑 · {album_count} 张")),
             );
             for (rank, &album_index) in self.search_matches.album_indices.iter().take(12).enumerate() {
@@ -992,9 +974,10 @@ impl MusicApp {
                 };
                 let row_entity = entity.clone();
                 container = container.child(
-                    Self::info_row(
+                    self.info_row(
                         "search-album-row",
                         rank,
+                        album.cover_art_id.as_deref(),
                         icons::ALBUM,
                         album.name.clone(),
                         album.artist.clone(),
@@ -1013,7 +996,7 @@ impl MusicApp {
                     div()
                         .pb(px(4.))
                         .text_size(px(11.5))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::TEXT_MUTED()))
                         .child(format!("还有 {} 张专辑，输入更精确的关键词查看", album_count - 12)),
                 );
             }
@@ -1025,7 +1008,7 @@ impl MusicApp {
                     .pt(px(10.))
                     .pb(px(2.))
                     .text_size(px(11.5))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child(format!("艺术家 · {artist_count} 位")),
             );
             for (rank, artist_index) in self.artists_matching_ranked().into_iter().take(12).enumerate() {
@@ -1034,9 +1017,10 @@ impl MusicApp {
                 };
                 let row_entity = entity.clone();
                 container = container.child(
-                    Self::info_row(
+                    self.info_row(
                         "search-artist-row",
                         rank,
+                        None,
                         icons::ARTIST,
                         artist.name.clone(),
                         format!("{} 张专辑", artist.album_count),
@@ -1054,7 +1038,7 @@ impl MusicApp {
                 container = container.child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::TEXT_MUTED()))
                         .child(format!("还有 {} 位艺术家，输入更精确的关键词查看", artist_count - 12)),
                 );
             }

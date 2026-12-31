@@ -1,18 +1,19 @@
 mod core;
 mod player;
+mod platform;
 mod ui;
 
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Bounds, SharedString, TaskExt, TitlebarOptions, WindowBounds, WindowOptions,
-    px, size,
+    App, AppContext, Bounds, SharedString, TaskExt, TitlebarOptions, WindowAppearance, WindowBounds,
+    WindowOptions, px, size,
 };
 use gpui_platform::application;
 
 use crate::{
     core::{config, log},
-    ui::MusicApp,
+    ui::{MusicApp, theme},
 };
 
 fn main() {
@@ -33,22 +34,28 @@ fn main() {
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(1024.0), px(660.0))),
+                // 最小尺寸由普通/迷你模式各自在窗口尺寸观察器中约束，便于迷你模式缩小窗口。
+                window_min_size: Some(size(px(360.0), px(132.0))),
                 focus: true,
                 ..Default::default()
             },
-            move |_window, cx| cx.new(|cx| MusicApp::new(cx, config)),
+            move |window, cx| {
+                let system_light = matches!(window.appearance(), WindowAppearance::Light);
+                let app = cx.new(|cx| MusicApp::new(cx, config, system_light));
+                let _ = app.update(cx, |app, cx| app.attach_window(window, cx));
+                app
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);
 
-        // 窗口创建后给系统标题栏套上深色（Windows 11 DWM），并写一条就绪日志。
+        // 窗口创建后给系统标题栏套上当前主题配色（Windows 11 DWM），并写一条就绪日志。
         cx.spawn(async move |cx| {
             for _ in 0..12 {
                 cx.background_executor()
                     .timer(Duration::from_millis(120))
                     .await;
-                if apply_dark_titlebar() {
+                if apply_titlebar_theme() {
                     break;
                 }
             }
@@ -60,40 +67,82 @@ fn main() {
     });
 }
 
-/// 把原生标题栏染成与侧边栏一致的深色，并用白色标题文字。
+/// 按当前主题给原生标题栏套用深色/浅色配色。
 #[cfg(target_os = "windows")]
-fn apply_dark_titlebar() -> bool {
+pub(crate) fn apply_titlebar_theme() -> bool {
     use std::ffi::c_void;
 
+    #[repr(C)]
+    #[derive(Debug)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
     unsafe extern "system" {
-        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
         fn DwmSetWindowAttribute(
             hwnd: *mut c_void,
             attribute: u32,
             value: *const c_void,
             size: u32,
         ) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
     }
 
-    let title: Vec<u16> = "Music One\0".encode_utf16().collect();
+    let (caption_color, text_color) = theme::titlebar_colors();
+    let dark: i32 = if theme::is_light() { 0 } else { 1 };
+    let raw = crate::platform::main_window_handle();
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = raw as *mut c_void;
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if hwnd.is_null() {
-            return false;
-        }
-        let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const c_void, 4);
-        // 35 = DWMWA_CAPTION_COLOR，COLORREF 为 0x00BBGGRR（#13151B）。
-        let caption_color: u32 = 0x001B1513;
-        let _ = DwmSetWindowAttribute(hwnd, 35, &caption_color as *const _ as *const c_void, 4);
-        // 36 = DWMWA_TEXT_COLOR（#ECF0F6）。
-        let text_color: u32 = 0x00F6F0EC;
+        // 35 = DWMWA_CAPTION_COLOR，COLORREF 为 0x00BBGGRR。
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            35,
+            &caption_color as *const _ as *const c_void,
+            4,
+        );
+        // 36 = DWMWA_TEXT_COLOR。
         let _ = DwmSetWindowAttribute(hwnd, 36, &text_color as *const _ as *const c_void, 4);
+        // 以原始位置/尺寸重新应用一次窗口位置，强制 DWM 重绘非客户区（标题栏）。
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) != 0 {
+            let width = (rect.right - rect.left).max(1);
+            let height = (rect.bottom - rect.top).max(1);
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                rect.left,
+                rect.top,
+                width,
+                height,
+                0x0004 | 0x0020, // SWP_NOZORDER | SWP_FRAMECHANGED
+            );
+        }
         true
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_dark_titlebar() -> bool {
+pub(crate) fn apply_titlebar_theme() -> bool {
     true
 }

@@ -124,6 +124,16 @@ pub fn queue_path() -> PathBuf {
     app_dir().join("queue.json")
 }
 
+/// 封面图片缓存目录。
+pub fn covers_dir() -> PathBuf {
+    app_dir().join("covers")
+}
+
+/// 本地歌词缓存目录（.lrc 文件）。
+pub fn lyrics_dir() -> PathBuf {
+    app_dir().join("lyrics")
+}
+
 /// 读取配置；不存在时写入默认配置，损坏时备份后重建默认配置。
 pub fn load_or_init() -> AppConfig {
     let path = config_path();

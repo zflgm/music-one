@@ -14,11 +14,11 @@
 | Batch 2.5 | 本地曲库（本地文件夹扫描与浏览） | 计划中 |
 | Batch 3 | 真正听歌（libmpv 播放、队列、自动下一首、seek、音量） | ✅ 已完成（真实曲库实机验证） |
 | Batch 4 | 曲库功能（搜索、专辑/艺术家页、歌单、收藏、队列持久化、scrobble） | ✅ 已完成（真实曲库实机验证，歌单实机为空状态、接口由单测覆盖） |
-| Batch 5 | 听歌体验（封面缓存、本地歌词、浅色主题、快捷键、托盘、媒体键、迷你模式） | 计划中 |
+| Batch 5 | 听歌体验（封面缓存、本地歌词、浅色主题、快捷键、托盘、媒体键、迷你模式） | ✅ 已完成（真实曲库实机验证，含歌词加载与迷你模式） |
 | Batch 5.5 | LX Music 兼容自定义音源（独立模式，需单独评估） | 计划中 |
 | Batch 6 | 打包交付（安装包或绿色版 + `libmpv-2.dll`、图标、README） | 计划中 |
 
-详细自测记录见 [docs/BATCH1_REPORT.md](docs/BATCH1_REPORT.md)、[docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)、[docs/BATCH3_REPORT.md](docs/BATCH3_REPORT.md)、[docs/BATCH4_REPORT.md](docs/BATCH4_REPORT.md)。
+详细自测记录见 [docs/BATCH1_REPORT.md](docs/BATCH1_REPORT.md)、[docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)、[docs/BATCH3_REPORT.md](docs/BATCH3_REPORT.md)、[docs/BATCH4_REPORT.md](docs/BATCH4_REPORT.md)、[docs/BATCH5_REPORT.md](docs/BATCH5_REPORT.md)。
 
 ## 曲库与音源
 
@@ -123,10 +123,20 @@ cargo test --offline
 - **播放上报**：播放开始时后台 `scrobble(submission=false)`，播放进度达到 `min(50%, 4 分钟)` 时提交一次 `scrobble(submission=true)`。
 - **验证**：`cargo build` 0 警告、`cargo test` 53 项全部通过；真实曲库（4991 首）实机验证同步（含新接口）、专辑/艺术家/收藏/队列页面、搜索与快捷键、收藏与取消、队列重启恢复、播放上报，详见 [docs/BATCH4_REPORT.md](docs/BATCH4_REPORT.md)。
 
+## Batch 5 已实现
+
+- **封面磁盘缓存**：`%APPDATA%\MusicOne\covers`，按 `md5("cover:<id>")` 缓存 128px 缩略图；最多 4 并发后台下载，失败不重试；歌曲行、搜索结果、专辑 / 艺术家列表与详情头、播放条均已接入。
+- **歌词**：通过 Navidrome `getLyricsBySongId` 获取结构化歌词（LRC），解析 LRC 写入 `%APPDATA%\MusicOne\lyrics` 本地缓存；右侧 320px 歌词面板支持当前行高亮、自动居中滚动与点击歌词行跳转；`Ctrl+L` 或播放条「歌词」按钮切换。
+- **浅色主题 / 跟随系统**：运行时深浅色板；设置页主题三按钮立即生效并同步原生标题栏颜色；跟随系统时响应 Windows 外观变化。
+- **全局快捷键**：`Ctrl+K` 搜索、`Ctrl+L` 歌词、`Ctrl+Shift+M` 迷你模式、`Space` 播放 / 暂停、`Ctrl+←/→` 上一首 / 下一首、`Ctrl+↑/↓` 音量 ±5%、`M` 静音；点击歌曲后自动退出输入状态。
+- **系统托盘与媒体键**：托盘图标（嵌入应用图标）、右键菜单（显示主窗口 / 播放暂停 / 上一首 / 下一首 / 退出）、左键双击恢复主窗口；注册全局媒体键播放暂停 / 上一首 / 下一首。
+- **迷你模式**：420×150 紧凑播放器，封面、歌曲信息、收藏、控制按钮、可点击进度条、歌词按钮与退出；窗口置顶，可一键恢复普通窗口。
+- **验证**：`cargo build` 0 警告、`cargo test` 58 项全部通过；真实曲库（4991 首）实机验证深 / 浅色标题栏、封面加载、歌词面板（《遥远的你》52 行同步歌词）与空歌词状态、快捷键、媒体键、迷你模式，详见 [docs/BATCH5_REPORT.md](docs/BATCH5_REPORT.md)。
+
 ## 说明
 
-- 封面图尚未加载，专辑/歌曲仍使用图标占位；封面缓存与歌词、浅色主题等一起放到 Batch 5。
-- 队列页暂不支持拖拽排序或删除单项；随机/循环模式留到 Batch 5。
+- 封面缓存、歌词、浅色主题、快捷键、托盘、媒体键、迷你模式已在 Batch 5 完成。
+- 队列页暂不支持拖拽排序或删除单项；随机 / 循环模式尚未实现，留待后续打磨。
 - 无缓存时的 128 首预览歌曲没有真实音频，点击会在播放条提示先连接 Navidrome 同步曲库。
 - `vendor/mpv/libmpv-2.dll`（约 117 MB）超出 GitHub 单文件限制，不纳入 Git；本地保留在 `vendor/mpv/`，后续可在 Release 或文档中提供下载方式。
 - 当前没有 Git 远端仓库；等正式发版时再建 GitHub 仓库并推送。

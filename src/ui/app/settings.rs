@@ -244,6 +244,12 @@ impl MusicApp {
                     cx.notify();
                 }
             }
+            WorkerEvent::CoverReady { cover_id, result } => {
+                self.handle_cover_ready(cover_id, result, cx);
+            }
+            WorkerEvent::LyricsLoaded { track_id, result } => {
+                self.handle_lyrics_loaded(track_id, result, cx);
+            }
             WorkerEvent::SyncProgress(progress) => {
                 if self.worker_busy == Some(Operation::Syncing) {
                     self.sync_progress = Some(progress);
@@ -470,13 +476,26 @@ impl MusicApp {
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let connection_card = self.render_connection_card(cx);
         let app_card = settings_card("外观与播放")
-            .child(setting_row("主题", "深色（Batch 2 仍只提供深色）"))
+            .child(self.render_theme_row(cx))
             .child(setting_row("默认音量", format!("{:.0}%", self.config.volume)))
             .child(setting_row("界面框架", "GPUI 0.3.0"))
             .child(setting_row("音频内核", "libmpv（真实播放）"))
             .child(setting_row(
                 "曲库抽象",
                 "MusicSource · 本地 / Navidrome / 自定义音源",
+            ));
+
+        let shortcuts_card = settings_card("快捷键")
+            .child(setting_row("播放 / 暂停", "空格（输入框聚焦时不触发）"))
+            .child(setting_row("上一首 / 下一首", "Ctrl + ← / Ctrl + →"))
+            .child(setting_row("音量 ±5%", "Ctrl + ↑ / Ctrl + ↓"))
+            .child(setting_row("静音 / 取消静音", "M"))
+            .child(setting_row("搜索", "Ctrl + K（任意页面可用）"))
+            .child(setting_row("歌词面板", "Ctrl + L"))
+            .child(setting_row("迷你模式", "Ctrl + Shift + M"))
+            .child(setting_row(
+                "全局媒体键",
+                "键盘播放/暂停、上一首、下一首（系统托盘同款）",
             ));
 
         let paths_card = settings_card("文件位置")
@@ -513,7 +532,66 @@ impl MusicApp {
             .gap(px(12.))
             .child(connection_card)
             .child(app_card)
+            .child(shortcuts_card)
             .child(paths_card)
+            .into_any_element()
+    }
+
+    fn render_theme_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        use config::ThemePreference;
+        let choices = [
+            (ThemePreference::Dark, "深色", "theme-dark"),
+            (ThemePreference::Light, "浅色", "theme-light"),
+            (ThemePreference::System, "跟随系统", "theme-system"),
+        ];
+        let mut buttons = div().flex().items_center().gap(px(8.));
+        for (preference, label, id) in choices {
+            let active = self.config.theme == preference;
+            buttons = buttons.child(
+                div()
+                    .id(id)
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(if active {
+                        theme::ACCENT()
+                    } else {
+                        theme::BORDER()
+                    }))
+                    .bg(rgb(if active {
+                        theme::ACCENT_DIM()
+                    } else {
+                        theme::SURFACE()
+                    }))
+                    .text_size(px(12.))
+                    .text_color(rgb(if active {
+                        theme::ACCENT_SOFT()
+                    } else {
+                        theme::TEXT_SECONDARY()
+                    }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::ROW_HOVER())))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_theme_preference(preference, cx);
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(px(24.))
+            .py(px(5.))
+            .child(
+                div()
+                    .w(px(88.))
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED()))
+                    .child("主题"),
+            )
+            .child(buttons)
             .into_any_element()
     }
 
@@ -522,7 +600,7 @@ impl MusicApp {
         let hint = div()
             .text_size(px(11.5))
             .line_height(px(18.))
-            .text_color(rgb(theme::TEXT_MUTED))
+            .text_color(rgb(theme::TEXT_MUTED()))
             .child("曲库来源为家用 NAS 上的 Navidrome（Subsonic API）。密码用 Windows DPAPI 加密后仅保存在本机，不写入配置文件；密码留空表示沿用已保存的密码。尚未同步真实曲库时，主界面继续显示 128 首预览歌曲。");
 
         let inputs = div()
@@ -544,20 +622,20 @@ impl MusicApp {
             .h(px(36.))
             .px(px(16.))
             .rounded_lg()
-            .bg(rgb(theme::SURFACE_2))
+            .bg(rgb(theme::SURFACE_2()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::BORDER()))
             .flex()
             .items_center()
             .justify_center()
             .cursor(CursorStyle::PointingHand)
-            .hover(|style| style.bg(rgb(theme::NAV_ACTIVE)))
+            .hover(|style| style.bg(rgb(theme::NAV_ACTIVE())))
             .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(if busy {
-                theme::TEXT_MUTED
+                theme::TEXT_MUTED()
             } else {
-                theme::TEXT
+                theme::TEXT()
             }))
             .child(test_label)
             .on_click(cx.listener(|this, _event, _window, cx| this.click_test_connection(cx)));
@@ -573,19 +651,19 @@ impl MusicApp {
             .px(px(18.))
             .rounded_lg()
             .bg(rgb(if busy {
-                theme::SURFACE_2
+                theme::SURFACE_2()
             } else {
-                theme::ACCENT
+                theme::ACCENT()
             }))
             .flex()
             .items_center()
             .justify_center()
             .cursor(CursorStyle::PointingHand)
-            .hover(|style| style.bg(rgb(theme::ACCENT_HOVER)))
+            .hover(|style| style.bg(rgb(theme::ACCENT_HOVER())))
             .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(if busy {
-                theme::TEXT_MUTED
+                theme::TEXT_MUTED()
             } else {
                 0xFFFFFF
             }))
@@ -601,7 +679,7 @@ impl MusicApp {
             .child(save_button);
 
         let status_row = if let Some(text) = self.busy_text() {
-            Some(status_line(theme::WARNING, text))
+            Some(status_line(theme::WARNING(), text))
         } else {
             self.notice
                 .as_ref()
@@ -645,7 +723,7 @@ impl MusicApp {
             .mt(px(10.))
             .pt(px(4.))
             .border_t_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::BORDER_SOFT()))
             .flex()
             .flex_col()
             .child(setting_row("当前列表", display_text))
@@ -679,9 +757,9 @@ impl MusicApp {
                     .flex_none()
                     .text_size(px(12.))
                     .text_color(rgb(if focused {
-                        theme::TEXT_SECONDARY
+                        theme::TEXT_SECONDARY()
                     } else {
-                        theme::TEXT_MUTED
+                        theme::TEXT_MUTED()
                     }))
                     .child(field.label()),
             )
@@ -692,12 +770,12 @@ impl MusicApp {
                     .w(px(560.))
                     .h(px(38.))
                     .rounded_lg()
-                    .bg(rgb(theme::BG))
+                    .bg(rgb(theme::BG()))
                     .border_1()
                     .border_color(rgb(if focused {
-                        theme::ACCENT
+                        theme::ACCENT()
                     } else {
-                        theme::BORDER
+                        theme::BORDER()
                     }))
                     .overflow_hidden()
                     .cursor(CursorStyle::IBeam)
@@ -764,8 +842,8 @@ impl MusicApp {
 
 fn notice_color(kind: NoticeKind) -> u32 {
     match kind {
-        NoticeKind::Success => theme::SUCCESS,
-        NoticeKind::Error => theme::DANGER,
+        NoticeKind::Success => theme::SUCCESS(),
+        NoticeKind::Error => theme::DANGER(),
     }
 }
 
@@ -789,7 +867,7 @@ fn status_line(color: u32, text: String) -> AnyElement {
                 .min_w(px(0.))
                 .text_size(px(12.))
                 .line_height(px(18.))
-                .text_color(rgb(theme::TEXT_SECONDARY))
+                .text_color(rgb(theme::TEXT_SECONDARY()))
                 .child(text),
         )
         .into_any_element()
@@ -801,9 +879,9 @@ fn settings_card(title: &'static str) -> Div {
         .flex()
         .flex_col()
         .rounded_xl()
-        .bg(rgb(theme::SURFACE))
+        .bg(rgb(theme::SURFACE()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::BORDER()))
         .px(px(18.))
         .py(px(14.))
         .child(
@@ -811,7 +889,7 @@ fn settings_card(title: &'static str) -> Div {
                 .pb(px(8.))
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT_SECONDARY))
+                .text_color(rgb(theme::TEXT_SECONDARY()))
                 .child(title),
         )
 }
@@ -827,7 +905,7 @@ fn setting_row(label: &'static str, value: impl Into<String>) -> Div {
                 .w(px(88.))
                 .flex_none()
                 .text_size(px(12.))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::TEXT_MUTED()))
                 .child(label),
         )
         .child(
@@ -836,7 +914,7 @@ fn setting_row(label: &'static str, value: impl Into<String>) -> Div {
                 .min_w(px(0.))
                 .truncate()
                 .text_size(px(12.5))
-                .text_color(rgb(theme::TEXT_SECONDARY))
+                .text_color(rgb(theme::TEXT_SECONDARY()))
                 .child(value.into()),
         )
 }

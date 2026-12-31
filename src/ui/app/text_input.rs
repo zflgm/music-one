@@ -117,7 +117,7 @@ fn caret_element(visible: bool) -> AnyElement {
         .w(px(1.5))
         .h(px(CARET_HEIGHT))
         .bg(if visible {
-            rgb(theme::ACCENT)
+            rgb(theme::ACCENT())
         } else {
             rgba(0x00000000)
         })
@@ -152,7 +152,7 @@ pub(super) fn render_search_field_content(
                     .flex_none()
                     .whitespace_nowrap()
                     .text_size(px(SEARCH_FONT_SIZE))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child("搜索歌曲、艺术家、专辑"),
             )
             .into_any_element();
@@ -212,9 +212,9 @@ pub(super) fn render_search_field_content(
             .whitespace_nowrap()
             .text_size(px(SEARCH_FONT_SIZE))
             .text_color(rgb(if is_marked {
-                theme::ACCENT_SOFT
+                theme::ACCENT_SOFT()
             } else {
-                theme::TEXT
+                theme::TEXT()
             }))
             .child(segment);
         if is_selected {
@@ -223,7 +223,7 @@ pub(super) fn render_search_field_content(
         if is_marked {
             segment_el = segment_el
                 .border_b_1()
-                .border_color(rgb(theme::ACCENT));
+                .border_color(rgb(theme::ACCENT()));
         }
         row = row.child(segment_el);
     }
@@ -260,7 +260,7 @@ pub(super) fn render_field_content(
                     .flex_none()
                     .whitespace_nowrap()
                     .text_size(px(INPUT_FONT_SIZE))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_MUTED()))
                     .child(form.placeholder(field)),
             )
             .into_any_element();
@@ -321,9 +321,9 @@ pub(super) fn render_field_content(
             .whitespace_nowrap()
             .text_size(px(INPUT_FONT_SIZE))
             .text_color(rgb(if is_marked {
-                theme::ACCENT_SOFT
+                theme::ACCENT_SOFT()
             } else {
-                theme::TEXT
+                theme::TEXT()
             }))
             .child(segment);
         if is_selected {
@@ -332,7 +332,7 @@ pub(super) fn render_field_content(
         if is_marked {
             segment_el = segment_el
                 .border_b_1()
-                .border_color(rgb(theme::ACCENT));
+                .border_color(rgb(theme::ACCENT()));
         }
         row = row.child(segment_el);
     }
