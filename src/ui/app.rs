@@ -6,12 +6,15 @@
 //! - `player_bar.rs`：底部播放条
 //! - `settings.rs` / `settings_form.rs`：Navidrome 设置、测试连接与同步
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, FocusHandle, Image, ImageFormat, IntoElement, Render, Window, div, prelude::*, px, rgb,
+    Bounds, Context, FocusHandle, Image, ImageFormat, IntoElement, Pixels, Render, Window, div,
+    prelude::*, px, rgb,
 };
 
 use crate::{
@@ -34,6 +37,7 @@ mod player_bar;
 mod settings;
 mod settings_form;
 mod sidebar;
+mod text_input;
 mod views;
 
 use settings_form::SettingsForm;
@@ -183,6 +187,8 @@ pub struct MusicApp {
     credential_store: CredentialStore,
     settings_form: SettingsForm,
     field_focus: [FocusHandle; 3],
+    /// 最近一次绘制时三个输入框的窗口内边界，用于点击定位光标与输入法候选窗定位。
+    field_bounds: [Rc<RefCell<Option<Bounds<Pixels>>>>; 3],
     worker_busy: Option<Operation>,
     sync_progress: Option<SyncProgress>,
     notice: Option<SettingsNotice>,
@@ -240,6 +246,7 @@ impl MusicApp {
 
         let (worker_tx, worker_rx) = mpsc::channel();
         let field_focus = [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()];
+        let field_bounds = std::array::from_fn(|_| Rc::new(RefCell::new(None)));
         let engine = MockEngine::new(config.volume);
 
         let mut app = Self {
@@ -253,6 +260,7 @@ impl MusicApp {
             credential_store,
             settings_form,
             field_focus,
+            field_bounds,
             worker_busy: None,
             sync_progress: None,
             notice,

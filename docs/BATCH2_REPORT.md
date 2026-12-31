@@ -25,7 +25,8 @@
 | `src/ui/app/sidebar.rs` | 左侧导航与底部状态卡（预览数据 / Navidrome 曲库与上次同步时间） |
 | `src/ui/app/views.rs` | 顶部栏副标题、歌曲虚拟列表、占位页文案 |
 | `src/ui/app/player_bar.rs` | 底部播放条 |
-| `src/ui/app/settings_form.rs` | 设置表单纯数据模型：三字段焦点、单行编辑、密码掩码、已保存密码回退，含 3 个单元测试 |
+| `src/ui/app/settings_form.rs` | 设置表单纯数据模型：三字段焦点/光标/选区/IME 预编辑状态、编辑与剪贴板操作、密码掩码、已保存密码回退，含 7 个单元测试 |
+| `src/ui/app/text_input.rs` | 基于 GPUI `EntityInputHandler` 的文本输入接入、输入框单行渲染（光标/选区/预编辑/横向滚动）与点击坐标换算 |
 | `src/ui/app/settings.rs` | 设置页渲染与交互：测试连接、保存并同步、后台线程、状态与进度展示、只读信息卡、文件位置卡、自动后台同步 |
 
 其他改动：`models.rs` 扩展 `artist_id` / `disc_number` / `cover_art_id` / `SourceKind`；`config.rs` 增加凭据与曲库缓存路径；`theme.rs` 增加成功/失败/警告色；`Cargo.toml` 新增 `md-5 = "=0.10.6"`、`rusqlite = "=0.37.0"`（bundled）、`ureq = "=2.12.1"`（json）、`url = "2"`。
@@ -57,7 +58,7 @@
 ### 4.1 自动化测试与构建
 
 - `cargo build`：通过，0 警告。
-- `cargo test`：28 个测试全部通过，覆盖配置、时钟、模拟数据、数据模型、Navidrome（含 token 已知向量、mock HTTP、JSON 解析与错误映射）、SQLite 缓存、DPAPI 往返与落盘、同步全流程与失败保留旧缓存、MockEngine、设置表单编辑/掩码/回退密码。
+- `cargo test`：34 个测试全部通过，覆盖配置、时钟、模拟数据、数据模型、Navidrome（含 token 已知向量、mock HTTP、JSON 解析与错误映射）、SQLite 缓存、DPAPI 往返与落盘、同步全流程与失败保留旧缓存、MockEngine、设置表单编辑/选区/剪贴板/IME/掩码/回退密码。
 - 额外验证：设置 `MUSIC_ONE_TEST_NAVIDROME_URL` 时针对真实 `http://navidrome.example.com:4533` 使用错误凭据返回“用户名或密码错误”（未接触真实账号密码）。
 
 ### 4.2 实机 GUI 自测（主显示器，测试数据隔离在临时 `.run-home`）
@@ -81,12 +82,23 @@
 
 测试结束后已关闭 `music-one.exe` 与 mock 服务，删除临时 `.run-home`、截图草稿与日志文件。
 
+## 4.1 设置页输入框修复（用户反馈后补充）
+
+- **问题核实**：旧版只用 `on_key_down` 手写了输入逻辑，没有接入 GPUI 文本输入通道（`EntityInputHandler` + `window.handle_input`），也没有光标/选区/IME 状态；实测删除键 `Delete`、`Ctrl+A`、`Ctrl+C`、`Ctrl+X` 均无效，`Ctrl+V` 只会追加到末尾，`Backspace` 只能删末尾字符、无法定点删除。用户反馈基本属实。
+- **框架调研结论**：GPUI 0.3.0 不提供内置输入框控件，标准文本输入需要应用实现 `EntityInputHandler` 并在绘制时 `window.handle_input(...)` 注册；此前是把这层能力漏掉了。
+- **修复内容**：
+  - 设置表单新增光标、选区与 IME 预编辑状态，支持 `Backspace/Delete`（含 Ctrl 按词删除）、方向键/`Home/End` 移动光标、`Shift` 选区、全选/复制/剪切/粘贴、点击定位光标、双击全选、按字符宽度横向滚动、密码掩码与中文粘贴。
+  - 实现 `EntityInputHandler` 并通过 `window.handle_input` 接入系统字符输入。
+  - 地址/用户名/密码是纯 ASCII 字段，这三个字段关闭平台 IME 组合（中文仍可粘贴），避免中文输入法开启时吞掉 `Ctrl+A/C/V`、方向键和 `Delete`。
+- **验证**：34 个单测通过；在隔离数据目录实机验证直接输入、`Backspace/Delete`、`Home/End`、`Ctrl+A`、替换选区、`Ctrl+C/X/V`、`Shift` 选区、双击全选、长文本滚动、密码掩码与 Tab 切换。
+
 ## 5. 已知限制与待办
 
 - **真实 Navidrome 同步尚未用真实凭据验证**：mock 响应按 Navidrome 0.66.0 的 Subsonic 字段构造，代码对可选字段做了容错；下一步由用户在设置页填入 `http://navidrome.example.com:4533` 与自己的账号密码，点击“测试连接 / 保存并同步”，再检查全部歌曲页是否出现完整曲库（约 5010 首）。若字段有差异，日志中只会出现错误信息，不会记录密码。
 - 播放仍为 `MockEngine` 模拟进度，不加载音频（Batch 3 接入 libmpv 与 Subsonic `stream` URL）。
 - 专辑 / 艺术家 / 歌单 / 收藏 / 队列页面仍是占位页（Batch 4）；顶部搜索框仅样式（Batch 4）。
 - 当前设置页未提供“清除已保存密码”按钮（`CredentialStore::clear_password` 已实现备用）。
+- 密码输入框允许 Ctrl+C/Ctrl+X 复制剪切明文（与常见密码框的禁止复制惯例不一致，后续可加保护）；暂未实现撤销/重做、鼠标拖拽选区、右键菜单；点击定位光标使用近似字宽，约有 1 个字符误差。
 - 曲库同步目前是全量拉取所有专辑详情，真实 5000 首曲库首次同步耗时会比 mock 长，已通过进度文案反馈；如过慢可在后续批次改为更高效的接口组合或增量同步。
 
 ## 6. 下一步建议

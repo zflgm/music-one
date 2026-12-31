@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, Context, CursorStyle, Div, FontWeight, IntoElement, KeyDownEvent, MouseButton, div,
-    prelude::*, px, rgb,
+    AnyElement, ClipboardItem, Context, CursorStyle, Div, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, Window, div, prelude::*, px, rgb,
 };
 
 use crate::core::{
@@ -14,6 +14,10 @@ use crate::core::{
 use crate::ui::theme;
 
 use super::settings_form::SettingsField;
+use super::text_input::{
+    INPUT_TEXT_PADDING, char_index_at_x, register_input_canvas, render_field_content,
+    scroll_offset,
+};
 use super::{MusicApp, NoticeKind, Operation, SettingsNotice, WorkerEvent};
 
 impl MusicApp {
@@ -73,8 +77,10 @@ impl MusicApp {
             return None;
         };
         // 回填规范化后的地址与去空白用户名，方便用户确认实际使用的值。
-        self.settings_form.server_url = server_url.clone();
-        self.settings_form.username = username.clone();
+        self.settings_form
+            .set_value(SettingsField::ServerUrl, server_url.clone());
+        self.settings_form
+            .set_value(SettingsField::Username, username.clone());
         Some((server_url, username, password))
     }
 
@@ -266,9 +272,36 @@ impl MusicApp {
 
     // ---------- 输入框事件 ----------
 
-    fn focus_field(&mut self, field: SettingsField, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        self.field_focus[field.index()].focus(window, cx);
-        self.settings_form.focused = Some(field);
+    fn focus_field(&mut self, field: SettingsField, window: &mut Window, cx: &mut Context<Self>) {
+        let focus_handle = self.field_focus[field.index()].clone();
+        focus_handle.focus(window, cx);
+        self.settings_form.focus(field);
+        window.notify_text_selection_changed(&focus_handle);
+        cx.notify();
+    }
+
+    fn handle_settings_field_click(
+        &mut self,
+        field: SettingsField,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_handle = self.field_focus[field.index()].clone();
+        focus_handle.focus(window, cx);
+        self.settings_form.focus(field);
+        if event.click_count >= 2 {
+            self.settings_form.select_all(field);
+        } else if let Some(bounds) = self.field_bounds[field.index()].borrow().clone() {
+            let display = self.settings_form.display_value(field);
+            let scroll = scroll_offset(field, &display, self.settings_form.edit(field).cursor);
+            let local_x =
+                (event.position.x - bounds.origin.x).as_f32() - INPUT_TEXT_PADDING + scroll;
+            let char_index = char_index_at_x(field, &display, local_x);
+            self.settings_form
+                .set_cursor_from_click(field, char_index, event.modifiers.shift);
+        }
+        window.notify_text_selection_changed(&focus_handle);
         cx.notify();
     }
 
@@ -276,21 +309,17 @@ impl MusicApp {
         &mut self,
         field: SettingsField,
         event: &KeyDownEvent,
-        window: &mut gpui::Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-
-        if modifiers.control && key.eq_ignore_ascii_case("v") {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                // 单行输入框：把换行替换为空格，避免粘贴多行文本破坏显示。
-                let single_line = text.replace(['\r', '\n'], " ");
-                self.settings_form.insert_text(field, &single_line);
-                cx.notify();
-            }
+        if self.settings_form.focused != Some(field) {
             return;
         }
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let control = modifiers.control;
+        let alt = modifiers.alt;
+
         if key == "tab" {
             let next = if modifiers.shift {
                 field.previous()
@@ -298,59 +327,108 @@ impl MusicApp {
                 field.next()
             };
             self.focus_field(next, window, cx);
+            cx.stop_propagation();
             return;
         }
         if key == "enter" {
             if self.worker_busy.is_none() {
                 self.click_save_and_sync(cx);
             }
+            cx.stop_propagation();
             return;
         }
         if key == "escape" {
-            self.settings_form.focused = None;
+            self.settings_form.blur();
             window.blur(cx);
             cx.notify();
-            return;
-        }
-        if key == "backspace" {
-            if !modifiers.control && !modifiers.alt {
-                self.settings_form.backspace(field);
-                cx.notify();
-            }
-            return;
-        }
-        if key == "delete" || key == "home" || key == "end" || key == "left" || key == "right" {
-            return;
-        }
-        if modifiers.control || modifiers.alt {
+            cx.stop_propagation();
             return;
         }
 
-        // 正常字符优先使用平台产生的 key_char（已处理 Shift 与符号）；
-        // 个别平台缺失 key_char 时，对单字符按键做兜底。
-        let typed = event.keystroke.key_char.clone().or_else(|| {
-            if key == "space" {
-                Some(" ".to_string())
-            } else {
-                let mut chars = key.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(ch), None) if ch.is_ascii_graphic() => {
-                        if modifiers.shift {
-                            Some(ch.to_ascii_uppercase().to_string())
-                        } else {
-                            Some(ch.to_string())
-                        }
-                    }
-                    _ => None,
+        let mut text_changed = false;
+        let mut selection_changed = false;
+        let mut handled = false;
+
+        match key {
+            "backspace" => {
+                if !alt {
+                    text_changed = self.settings_form.delete_backward(field, control);
+                    handled = true;
                 }
             }
-        });
-        if let Some(text) = typed {
-            if !text.is_empty() {
-                self.settings_form.insert_text(field, &text);
-                cx.notify();
+            "delete" => {
+                if !alt {
+                    text_changed = self.settings_form.delete_forward(field, control);
+                    handled = true;
+                }
             }
+            "left" => {
+                if !alt {
+                    selection_changed =
+                        self.settings_form.move_left(field, modifiers.shift, control);
+                    handled = true;
+                }
+            }
+            "right" => {
+                if !alt {
+                    selection_changed =
+                        self.settings_form.move_right(field, modifiers.shift, control);
+                    handled = true;
+                }
+            }
+            "home" => {
+                selection_changed = self.settings_form.move_home(field, modifiers.shift);
+                handled = true;
+            }
+            "end" => {
+                selection_changed = self.settings_form.move_end(field, modifiers.shift);
+                handled = true;
+            }
+            _ if control && !alt => match key.to_ascii_lowercase().as_str() {
+                "a" => {
+                    self.settings_form.select_all(field);
+                    selection_changed = true;
+                    handled = true;
+                }
+                "c" => {
+                    if let Some(text) = self.settings_form.selected_text(field) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    handled = true;
+                }
+                "x" => {
+                    if let Some(text) = self.settings_form.cut_selection(field) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        text_changed = true;
+                    }
+                    handled = true;
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        text_changed = self.settings_form.paste_text(field, &text);
+                    }
+                    handled = true;
+                }
+                _ => {}
+            },
+            _ => {}
         }
+
+        if !handled {
+            // 可打印字符不在这里插入：让按键继续走平台字符输入（WM_CHAR / 输入法），
+            // 由 `EntityInputHandler::replace_text_in_range` 统一写入，避免双重输入。
+            return;
+        }
+
+        let focus_handle = self.field_focus[field.index()].clone();
+        if text_changed {
+            window.notify_text_input_changed(&focus_handle);
+        }
+        if text_changed || selection_changed {
+            window.notify_text_selection_changed(&focus_handle);
+            cx.notify();
+        }
+        cx.stop_propagation();
     }
 
     // ---------- 设置页渲染 ----------
@@ -553,10 +631,9 @@ impl MusicApp {
 
     fn render_input_row(&self, field: SettingsField, cx: &mut Context<Self>) -> AnyElement {
         let focused = self.settings_form.focused == Some(field);
-        let display = self.settings_form.display_value(field);
-        let empty = display.is_empty();
-        let placeholder = self.settings_form.placeholder(field).to_string();
         let focus_handle = self.field_focus[field.index()].clone();
+        let content = render_field_content(field, &self.settings_form);
+        let input_canvas = register_input_canvas(self, field, cx);
 
         div()
             .flex()
@@ -577,9 +654,9 @@ impl MusicApp {
             .child(
                 div()
                     .id(field.element_id())
+                    .relative()
                     .w(px(560.))
                     .h(px(38.))
-                    .px(px(12.))
                     .rounded_lg()
                     .bg(rgb(theme::BG))
                     .border_1()
@@ -588,14 +665,13 @@ impl MusicApp {
                     } else {
                         theme::BORDER
                     }))
-                    .flex()
-                    .items_center()
+                    .overflow_hidden()
                     .cursor(CursorStyle::IBeam)
                     .track_focus(&focus_handle)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _event, window, cx| {
-                            this.focus_field(field, window, cx)
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.handle_settings_field_click(field, event, window, cx)
                         }),
                     )
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
@@ -603,17 +679,17 @@ impl MusicApp {
                     }))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(13.))
-                            .text_color(rgb(if empty {
-                                theme::TEXT_MUTED
-                            } else {
-                                theme::TEXT
-                            }))
-                            .child(if empty { placeholder } else { display }),
-                    ),
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .px(px(INPUT_TEXT_PADDING))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(content),
+                    )
+                    .child(input_canvas),
             )
             .into_any_element()
     }
