@@ -1,6 +1,9 @@
-use gpui::{AnyElement, Context, FontWeight, IntoElement, div, img, prelude::*, px, relative, rgb};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, canvas, div, img,
+    prelude::*, px, relative, rgb,
+};
 
-use crate::core::models::format_position;
+use crate::core::{config, log, models::format_position};
 use crate::player::PlayerState;
 use crate::ui::{icons, theme};
 
@@ -13,11 +16,23 @@ impl MusicApp {
         state: &PlayerState,
     ) -> AnyElement {
         let current_track = state.current_index.and_then(|index| self.tracks.get(index));
-        let (title, subtitle) = match current_track {
-            Some(track) => (track.title.clone(), format!("{} · {}", track.artist, track.album)),
-            None => (
+        let error_text = self
+            .playback_error
+            .clone()
+            .filter(|text| !text.is_empty())
+            .or_else(|| state.error.clone());
+        let (title, subtitle, subtitle_color) = match (current_track, error_text) {
+            (Some(track), Some(error)) => (track.title.clone(), error, theme::DANGER),
+            (Some(track), None) => (
+                track.title.clone(),
+                format!("{} · {}", track.artist, track.album),
+                theme::TEXT_MUTED,
+            ),
+            (None, Some(error)) => ("未在播放".to_string(), error, theme::DANGER),
+            (None, None) => (
                 "未在播放".to_string(),
                 "点击列表中的歌曲开始播放".to_string(),
+                theme::TEXT_MUTED,
             ),
         };
 
@@ -55,7 +70,7 @@ impl MusicApp {
                         div()
                             .truncate()
                             .text_size(px(11.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(subtitle_color))
                             .child(subtitle),
                     ),
             );
@@ -106,19 +121,48 @@ impl MusicApp {
             .child(play_button)
             .child(next_button);
 
+        let progress_bounds = self.progress_bounds.clone();
+        let progress_canvas = canvas(
+            |_, _, _| {},
+            move |bounds, _, _, _| {
+                *progress_bounds.borrow_mut() = Some(bounds);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
         let progress_bar = div()
+            .id("player-progress")
+            .relative()
             .flex_1()
-            .h(px(4.))
-            .rounded_full()
-            .bg(rgb(theme::PROGRESS_TRACK))
-            .overflow_hidden()
+            .h(px(16.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    this.seek_from_progress_click(event, cx);
+                }),
+            )
             .child(
                 div()
-                    .h_full()
-                    .w(relative(progress))
+                    .w_full()
+                    .h(px(4.))
                     .rounded_full()
-                    .bg(rgb(theme::ACCENT)),
-            );
+                    .bg(rgb(theme::PROGRESS_TRACK))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(progress))
+                            .rounded_full()
+                            .bg(rgb(theme::ACCENT)),
+                    ),
+            )
+            .child(progress_canvas);
 
         let duration_text = if state.duration_secs > 0.0 {
             format_position(state.duration_secs)
@@ -156,21 +200,39 @@ impl MusicApp {
             .flex_col()
             .flex_1()
             .min_w(px(0.))
-            .gap(px(9.))
+            .gap(px(3.))
             .child(controls)
             .child(progress_row);
 
-        let right = div()
-            .w(px(220.))
-            .flex_none()
+        let volume_bounds = self.volume_bounds.clone();
+        let volume_canvas = canvas(
+            |_, _, _| {},
+            move |bounds, _, _, _| {
+                *volume_bounds.borrow_mut() = Some(bounds);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let volume_bar = div()
+            .id("player-volume")
+            .relative()
+            .w(px(88.))
+            .h(px(16.))
             .flex()
             .items_center()
-            .justify_end()
-            .gap(px(10.))
-            .child(icons::icon(icons::VOLUME, 16.0, theme::TEXT_MUTED))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    this.set_volume_from_click(event, cx);
+                }),
+            )
             .child(
                 div()
-                    .w(px(88.))
+                    .w_full()
                     .h(px(4.))
                     .rounded_full()
                     .bg(rgb(theme::PROGRESS_TRACK))
@@ -183,6 +245,17 @@ impl MusicApp {
                             .bg(rgb(theme::TEXT_SECONDARY)),
                     ),
             )
+            .child(volume_canvas);
+
+        let right = div()
+            .w(px(220.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(10.))
+            .child(icons::icon(icons::VOLUME, 16.0, theme::TEXT_MUTED))
+            .child(volume_bar)
             .child(
                 div()
                     .w(px(34.))
@@ -206,5 +279,46 @@ impl MusicApp {
             .child(center)
             .child(right)
             .into_any_element()
+    }
+
+    fn seek_from_progress_click(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(bounds) = self.progress_bounds.borrow().clone() else {
+            return;
+        };
+        let duration = self.engine.state().duration_secs;
+        let width = bounds.size.width.as_f32();
+        if duration <= 0.0 || width <= 0.0 {
+            return;
+        }
+        let relative_x = (event.position.x - bounds.origin.x).as_f32();
+        let ratio = (relative_x / width).clamp(0.0, 1.0) as f64;
+        let target = duration * ratio;
+        self.engine.seek_to(target);
+        log::info(format!("跳转播放进度：{target:.1} / {duration:.1} 秒"));
+        cx.notify();
+    }
+
+    fn set_volume_from_click(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(bounds) = self.volume_bounds.borrow().clone() else {
+            return;
+        };
+        let width = bounds.size.width.as_f32();
+        if width <= 0.0 {
+            return;
+        }
+        let relative_x = (event.position.x - bounds.origin.x).as_f32();
+        let percent = ((relative_x / width).clamp(0.0, 1.0) as f64 * 100.0).round();
+        self.set_volume(percent, cx);
+    }
+
+    pub(super) fn set_volume(&mut self, percent: f64, cx: &mut Context<Self>) {
+        self.engine.set_volume(percent);
+        let volume = self.engine.state().volume;
+        self.config.volume = volume;
+        if let Err(error) = self.config.save_to(&config::config_path()) {
+            log::warn(format!("保存音量配置失败：{error:#}"));
+        }
+        log::info(format!("音量调整为 {volume:.0}%"));
+        cx.notify();
     }
 }

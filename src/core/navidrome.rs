@@ -228,7 +228,26 @@ impl NavidromeClient {
         })
     }
 
+    /// 构造 Subsonic `stream` 播放地址（带 salt + token 认证，原始音质不转码）。
+    /// 该 URL 含有密码派生出的临时 token，不能写入日志或展示到界面。
+    pub fn stream_url(&self, song_id: &str) -> String {
+        self.build_url_with_format(
+            "stream",
+            &[("id", song_id), ("maxBitRate", "0")],
+            false,
+        )
+    }
+
     fn build_url(&self, endpoint: &str, extra: &[(&str, &str)]) -> String {
+        self.build_url_with_format(endpoint, extra, true)
+    }
+
+    fn build_url_with_format(
+        &self,
+        endpoint: &str,
+        extra: &[(&str, &str)],
+        include_json_format: bool,
+    ) -> String {
         let salt = make_salt();
         let token = md5_hex(&format!("{}{}", self.password, salt));
         let mut params: Vec<(&str, &str)> = vec![
@@ -237,8 +256,10 @@ impl NavidromeClient {
             ("s", salt.as_str()),
             ("v", API_VERSION),
             ("c", CLIENT_NAME),
-            ("f", "json"),
         ];
+        if include_json_format {
+            params.push(("f", "json"));
+        }
         params.extend_from_slice(extra);
 
         let mut url = format!("{}/rest/{}.view?", self.base_url, endpoint);
@@ -700,6 +721,22 @@ mod tests {
         assert!(requests[0].contains("type=alphabeticalByName"));
         assert!(requests[0].contains("offset=0"));
         assert!(requests[0].contains("size=500"));
+    }
+
+    #[test]
+    fn stream_url_contains_auth_and_song_id_without_plaintext_password() {
+        let client = NavidromeClient::new("http://nas.local:4533/", "demo", "s3cret").unwrap();
+        let url = client.stream_url("song & 1");
+        assert!(url.starts_with("http://nas.local:4533/rest/stream.view?"));
+        assert!(url.contains("id=song%20%26%201"));
+        assert!(url.contains("maxBitRate=0"));
+        assert!(url.contains("u=demo"));
+        assert!(url.contains("t="));
+        assert!(url.contains("s="));
+        assert!(url.contains("v=1.16.1"));
+        assert!(url.contains("c=MusicOne"));
+        assert!(!url.contains("s3cret"));
+        assert!(!url.contains("f=json"));
     }
 
     #[test]

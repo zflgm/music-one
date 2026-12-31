@@ -443,7 +443,7 @@ impl MusicApp {
             .child(setting_row("主题", "深色（Batch 2 仍只提供深色）"))
             .child(setting_row("默认音量", format!("{:.0}%", self.config.volume)))
             .child(setting_row("界面框架", "GPUI 0.3.0"))
-            .child(setting_row("音频内核", "libmpv（Batch 3 接入播放）"))
+            .child(setting_row("音频内核", "libmpv（真实播放）"))
             .child(setting_row(
                 "曲库抽象",
                 "MusicSource · 本地 / Navidrome / 自定义音源",

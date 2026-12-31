@@ -3,7 +3,6 @@ use gpui::{
 };
 
 use crate::core::clock;
-use crate::player::PlaybackEngine;
 use crate::ui::{icons, theme};
 
 use super::{MusicApp, NavView};
@@ -183,7 +182,7 @@ impl MusicApp {
                             })
                             .on_click(move |_event, _window, cx| {
                                 row_entity.update(cx, |this, cx| {
-                                    this.load_index(index, cx);
+                                    this.play_index(index, cx);
                                 });
                             })
                             .child(

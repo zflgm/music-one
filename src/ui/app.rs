@@ -28,7 +28,9 @@ use crate::{
         navidrome::ServerInfo,
         sync::{SyncProgress, SyncSummary},
     },
-    player::{MockEngine, PlaybackEngine},
+    player::{
+        MpvEngine, PlayQueue, PlaybackEngine, UnavailableEngine, resolve_track_uri,
+    },
 };
 
 use super::{icons, theme};
@@ -129,7 +131,7 @@ impl NavView {
             NavView::Artists => "艺术家数据已随同步写入本地缓存，艺术家页将在 Batch 4 展示聚合结果。",
             NavView::Playlists => "Batch 4 接入歌单后，这里展示 Navidrome 里的播放列表。",
             NavView::Favorites => "收藏歌曲会与 Navidrome 同步，在后续批次接入。",
-            NavView::Queue => "Batch 3 接入 libmpv 后，这里展示当前队列并支持拖拽排序。",
+            NavView::Queue => "Batch 4 将展示当前队列并支持拖拽排序与管理。",
             NavView::Settings => "",
         }
     }
@@ -179,7 +181,10 @@ pub struct MusicApp {
     config: AppConfig,
     active_view: NavView,
     tracks: Vec<Track>,
-    engine: MockEngine,
+    engine: Box<dyn PlaybackEngine>,
+    queue: PlayQueue,
+    /// 解析播放地址阶段的错误（如未连接 Navidrome、预览歌曲、文件不存在），与内核错误一起显示在播放条。
+    playback_error: Option<String>,
     logo: Arc<Image>,
     /// 当前列表是否为 Batch 1 的 128 首模拟歌曲。
     tracks_are_demo: bool,
@@ -189,6 +194,9 @@ pub struct MusicApp {
     field_focus: [FocusHandle; 3],
     /// 最近一次绘制时三个输入框的窗口内边界，用于点击定位光标与输入法候选窗定位。
     field_bounds: [Rc<RefCell<Option<Bounds<Pixels>>>>; 3],
+    /// 播放进度条与音量条的窗口内边界，用于点击定位跳转/调节音量。
+    progress_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    volume_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     worker_busy: Option<Operation>,
     sync_progress: Option<SyncProgress>,
     notice: Option<SettingsNotice>,
@@ -250,13 +258,27 @@ impl MusicApp {
         let (worker_tx, worker_rx) = mpsc::channel();
         let field_focus = [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()];
         let field_bounds = std::array::from_fn(|_| Rc::new(RefCell::new(None)));
-        let engine = MockEngine::new(config.volume);
+        let progress_bounds = Rc::new(RefCell::new(None));
+        let volume_bounds = Rc::new(RefCell::new(None));
+        let engine: Box<dyn PlaybackEngine> = match MpvEngine::new(config.volume) {
+            Ok(engine) => {
+                log::info("libmpv 播放内核初始化完成（ao=wasapi, vo=null）");
+                Box::new(engine)
+            }
+            Err(error) => {
+                log::warn(format!("libmpv 初始化失败，播放不可用：{error}"));
+                Box::new(UnavailableEngine::new(config.volume, error))
+            }
+        };
+        let queue = PlayQueue::new((0..tracks.len()).collect());
 
         let mut app = Self {
             config,
             active_view: NavView::Songs,
             tracks,
             engine,
+            queue,
+            playback_error: None,
             logo,
             tracks_are_demo,
             library_stats,
@@ -264,6 +286,8 @@ impl MusicApp {
             settings_form,
             field_focus,
             field_bounds,
+            progress_bounds,
+            volume_bounds,
             worker_busy: None,
             sync_progress: None,
             notice,
@@ -280,13 +304,13 @@ impl MusicApp {
         app
     }
 
-    /// 200ms 刷新一次模拟进度与后台同步事件。
+    /// 约 120ms 刷新一次播放状态与后台同步事件。
     fn start_ticker(&mut self, cx: &mut Context<Self>) {
         let mut last = Instant::now();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(200))
+                    .timer(Duration::from_millis(120))
                     .await;
                 let now = Instant::now();
                 let delta = now.duration_since(last).as_secs_f64().min(2.0);
@@ -339,51 +363,65 @@ impl MusicApp {
         }
     }
 
-    fn load_index(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// 加载并播放 `tracks[index]`：先解析带认证的音频流地址或本地文件路径，再交给 libmpv。
+    pub(super) fn play_index(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(track) = self.tracks.get(index).cloned() else {
             return;
         };
-        self.engine.load(index, track.duration_secs as f64);
-        log::info(format!("（模拟）播放：{} - {}", track.artist, track.title));
+        let password = self.settings_form.effective_password();
+        let uri = match resolve_track_uri(
+            &track,
+            &self.config.navidrome.server_url,
+            &self.config.navidrome.username,
+            password.as_deref(),
+        ) {
+            Ok(uri) => uri,
+            Err(message) => {
+                self.playback_error = Some(message.clone());
+                log::warn(format!(
+                    "无法播放 {} - {}：{}",
+                    track.artist, track.title, message
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        self.playback_error = None;
+        self.queue.start(index);
+        self.engine
+            .load(index, &uri, track.duration_secs as f64);
+        log::info(format!("开始播放：{} - {}", track.artist, track.title));
         cx.notify();
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        if self.engine.state().current_index.is_none() && !self.tracks.is_empty() {
-            self.load_index(0, cx);
+        if self.engine.state().current_index.is_none() {
+            if let Some(first) = self.queue.first() {
+                self.play_index(first, cx);
+            }
             return;
         }
         self.engine.toggle();
+        let playing = self.engine.state().playing;
+        log::info(if playing { "继续播放" } else { "暂停播放" });
         cx.notify();
     }
 
     fn play_relative(&mut self, offset: isize, cx: &mut Context<Self>) {
-        let total = self.tracks.len();
-        if total == 0 {
-            return;
-        }
-        let current = self.engine.state().current_index;
-        let index = match (current, offset) {
-            (Some(index), -1) => (index + total - 1) % total,
-            (Some(index), 1) => (index + 1) % total,
-            (None, _) => 0,
-            (Some(index), _) => index,
+        let index = match offset {
+            -1 => self.queue.peek_previous(),
+            1 => self.queue.peek_next(),
+            _ => None,
         };
-        self.load_index(index, cx);
+        if let Some(index) = index {
+            self.play_index(index, cx);
+        }
     }
 
     fn advance_after_end(&mut self, cx: &mut Context<Self>) {
-        let total = self.tracks.len();
-        if total == 0 {
-            return;
+        if let Some(next) = self.queue.peek_next() {
+            self.play_index(next, cx);
         }
-        let next = self
-            .engine
-            .state()
-            .current_index
-            .map(|index| (index + 1) % total)
-            .unwrap_or(0);
-        self.load_index(next, cx);
     }
 
     /// 从 SQLite 缓存重新加载歌曲列表与统计信息；失败时保留当前列表。
@@ -403,8 +441,11 @@ impl MusicApp {
                     self.tracks_are_demo = false;
                     log::info(format!("已从本地缓存加载歌曲 {} 首", self.tracks.len()));
                 }
-                // 库替换后旧索引可能失效；Batch 2 仍是模拟播放，直接重置状态最稳妥。
-                self.engine = MockEngine::new(self.config.volume);
+                // 曲库替换后旧索引失效：停止当前播放并按新列表重建队列。
+                self.engine.stop();
+                self.queue = PlayQueue::new((0..self.tracks.len()).collect());
+                self.playback_error = None;
+                log::info("曲库已替换，停止当前播放并重置播放队列");
                 cx.notify();
                 true
             }

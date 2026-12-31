@@ -10,15 +10,15 @@
 | --- | --- | --- |
 | Batch 0 | 技术验证（GPUI + libmpv） | ✅ 已完成 |
 | Batch 1 | 正式工程骨架 + 深色界面壳（模拟数据） | ✅ 已完成 |
-| Batch 2 | 连接 Navidrome（Subsonic API / SQLite 缓存 / 凭据存储） | ✅ 已完成（mock 全流程验证；真实凭据待用户设置页输入确认） |
+| Batch 2 | 连接 Navidrome（Subsonic API / SQLite 缓存 / 凭据存储） | ✅ 已完成（真实 Navidrome 同步 4991 首验证通过） |
 | Batch 2.5 | 本地曲库（本地文件夹扫描与浏览） | 计划中 |
-| Batch 3 | 真正听歌（libmpv 播放、队列、自动下一首、seek、音量） | 下一步 |
+| Batch 3 | 真正听歌（libmpv 播放、队列、自动下一首、seek、音量） | ✅ 已完成（真实曲库实机验证） |
 | Batch 4 | 曲库功能（搜索、专辑/艺术家页、歌单、收藏、scrobble） | 计划中 |
 | Batch 5 | 听歌体验（封面缓存、本地歌词、浅色主题、快捷键、托盘、媒体键、迷你模式） | 计划中 |
 | Batch 5.5 | LX Music 兼容自定义音源（独立模式，需单独评估） | 计划中 |
 | Batch 6 | 打包交付（安装包或绿色版 + `libmpv-2.dll`、图标、README） | 计划中 |
 
-详细自测记录见 [docs/BATCH1_REPORT.md](docs/BATCH1_REPORT.md)、[docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)。
+详细自测记录见 [docs/BATCH1_REPORT.md](docs/BATCH1_REPORT.md)、[docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)、[docs/BATCH3_REPORT.md](docs/BATCH3_REPORT.md)。
 
 ## 曲库与音源
 
@@ -52,7 +52,7 @@ music-one/
 │  ├─ core/        配置、日志、数据模型、曲库抽象、模拟数据
 │  │               navidrome.rs（Subsonic API）、sync.rs（同步编排）、
 │  │               library.rs（SQLite 缓存）、credential.rs（DPAPI）、clock.rs
-│  ├─ player/      PlaybackEngine trait 与 MockEngine
+│  ├─ player/      PlaybackEngine trait、MpvEngine（单线程 libmpv）、PlayQueue、resolve_track_uri、MockEngine/UnavailableEngine
 │  └─ ui/          主题、图标、GPUI 界面
 │     ├─ app.rs                应用状态协调层
 │     └─ app/                  sidebar / views / player_bar / settings / settings_form
@@ -100,12 +100,21 @@ cargo test --offline
 - **密码安全**：Windows DPAPI 加密保存，配置文件与日志不出现密码。
 - **全部歌曲页展示真实曲库**：同步完成后列表、歌曲数、侧栏状态卡切到 Navidrome 缓存；重启离线读取缓存；无缓存时保留 128 首预览歌曲，不显示空状态；有已保存连接且无缓存时启动后台自动同步。
 - **模块化拆分**：`ui/app.rs` 仅保留状态协调，页面拆分到 `ui/app/` 下独立模块。
-- 自动化测试 28 项全部通过，编译 0 警告；mock Navidrome 全流程实机验证通过，详见 [docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)。
+- 自动化测试 34 项全部通过，编译 0 警告；mock Navidrome 全流程实机验证通过，详见 [docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)。
+
+## Batch 3 已实现
+
+- **libmpv 真实播放**：`MpvEngine` 用独立 `mpv-player` 线程独占 mpv handle，UI 通过命令通道与状态快照交互；启动参数 `vo=null`、`ao=wasapi`、`gapless-audio=yes`、`audio-display=no`。
+- **Navidrome 音频流**：按歌曲 ID 生成带 salt + MD5 token 的 Subsonic `stream.view` URL（`maxBitRate=0` 请求原始音质，不转码），URL 与密码不写入日志/错误信息。
+- **播放控制**：点击歌曲播放、播放/暂停、上一首/下一首（队列首尾循环）、点击进度条 seek、点击音量条调节并记住音量、自然播完自动下一首。
+- **队列模块**：`PlayQueue` 维护曲目顺序与当前位置；队列页面展示与持久化留到 Batch 4。
+- **错误处理**：解析音频地址失败、libmpv 加载/解码失败时停止播放并在播放条副标题以红色显示中文错误，日志记录原因；初始化失败使用兜底内核避免崩溃。
+- **验证**：`cargo build` 0 警告、`cargo test` 44 项全部通过；真实 Navidrome 曲库（4991 首）实机验证播放、暂停、切歌、seek、音量、暂停中切歌、播完自动下一首全部通过，详见 [docs/BATCH3_REPORT.md](docs/BATCH3_REPORT.md)。
 
 ## 说明
 
-- 当前播放是 `MockEngine` 模拟进度，不加载真实音频；Batch 3 接入 libmpv 播放并加载 Subsonic `stream` 音频链接。
 - 顶部搜索框目前只是样式，不接收输入；Batch 4 实现真实搜索。
-- 专辑 / 艺术家 / 歌单 / 收藏 / 队列页在 Batch 2 仍是占位页；歌单、收藏、搜索等在 Batch 4 实现。
+- 专辑 / 艺术家 / 歌单 / 收藏 / 队列页暂时仍是占位页；歌单、收藏、搜索、队列页与播放持久化在 Batch 4 实现。
+- 无缓存时的 128 首预览歌曲没有真实音频，点击会在播放条提示先连接 Navidrome 同步曲库。
 - `vendor/mpv/libmpv-2.dll`（约 117 MB）超出 GitHub 单文件限制，不纳入 Git；本地保留在 `vendor/mpv/`，后续可在 Release 或文档中提供下载方式。
 - 当前没有 Git 远端仓库；等正式发版时再建 GitHub 仓库并推送。
