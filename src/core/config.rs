@@ -109,6 +109,16 @@ pub fn log_dir() -> PathBuf {
     app_dir().join("logs")
 }
 
+/// Windows DPAPI 加密后的 Navidrome 密码文件（不放进 config.json）。
+pub fn credential_path() -> PathBuf {
+    app_dir().join("credential.dat")
+}
+
+/// SQLite 曲库缓存文件。它只是缓存，随时可以从 Navidrome 重新拉取。
+pub fn library_db_path() -> PathBuf {
+    app_dir().join("library.db")
+}
+
 /// 读取配置；不存在时写入默认配置，损坏时备份后重建默认配置。
 pub fn load_or_init() -> AppConfig {
     let path = config_path();

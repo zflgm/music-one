@@ -1,0 +1,722 @@
+//! Navidrome / Subsonic API 客户端。
+//!
+//! 只负责请求拼装、token 认证、JSON 解析与错误信息中文化，不碰 UI 和数据库。
+//! 认证使用 Subsonic 推荐的 salt + md5(password + salt)，明文密码不会出现在 URL 中。
+
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use md5::{Digest, Md5};
+use serde::Deserialize;
+use url::Url;
+
+const API_VERSION: &str = "1.16.1";
+const CLIENT_NAME: &str = "MusicOne";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavidromeErrorKind {
+    InvalidUrl,
+    Auth,
+    Api,
+    Network,
+    Parse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavidromeError {
+    pub kind: NavidromeErrorKind,
+    pub message: String,
+}
+
+impl NavidromeError {
+    fn new(kind: NavidromeErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for NavidromeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NavidromeError {}
+
+type Result<T> = std::result::Result<T, NavidromeError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub api_version: String,
+    pub server_type: String,
+    pub server_version: String,
+    pub open_subsonic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumSummary {
+    pub id: String,
+    pub name: String,
+    pub artist: String,
+    pub artist_id: Option<String>,
+    pub year: Option<u32>,
+    pub song_count: u32,
+    pub cover_art_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumDetail {
+    pub id: String,
+    pub name: String,
+    pub artist: String,
+    pub artist_id: Option<String>,
+    pub year: Option<u32>,
+    pub song_count: u32,
+    pub cover_art_id: Option<String>,
+    pub songs: Vec<SongDetail>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SongDetail {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub artist_id: Option<String>,
+    pub album: String,
+    pub album_id: Option<String>,
+    pub duration_secs: u32,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub cover_art_id: Option<String>,
+}
+
+pub struct NavidromeClient {
+    agent: ureq::Agent,
+    base_url: String,
+    username: String,
+    password: String,
+}
+
+impl NavidromeClient {
+    pub fn new(server_url: &str, username: &str, password: &str) -> Result<Self> {
+        let base_url = normalize_server_url(server_url)?;
+        let username = username.trim();
+        if username.is_empty() {
+            return Err(NavidromeError::new(
+                NavidromeErrorKind::InvalidUrl,
+                "用户名不能为空",
+            ));
+        }
+        if password.is_empty() {
+            return Err(NavidromeError::new(
+                NavidromeErrorKind::Auth,
+                "密码不能为空",
+            ));
+        }
+        let agent = ureq::AgentBuilder::new()
+            .timeout(REQUEST_TIMEOUT)
+            .build();
+        Ok(Self {
+            agent,
+            base_url,
+            username: username.to_string(),
+            password: password.to_string(),
+        })
+    }
+
+    /// `ping`：验证服务器可达、认证有效，并取回服务器版本信息。
+    pub fn ping(&self) -> Result<ServerInfo> {
+        let response = self.request("ping", &[])?;
+        Ok(ServerInfo {
+            api_version: response
+                .version
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| API_VERSION.to_string()),
+            server_type: response.server_type.unwrap_or_default(),
+            server_version: response.server_version.unwrap_or_default(),
+            open_subsonic: response.open_subsonic,
+        })
+    }
+
+    /// 分页拉取专辑列表（按名称字母序）。
+    pub fn get_album_list(&self, offset: usize, size: usize) -> Result<Vec<AlbumSummary>> {
+        let offset_text = offset.to_string();
+        let size_text = size.to_string();
+        let response = self.request(
+            "getAlbumList2",
+            &[
+                ("type", "alphabetical"),
+                ("offset", offset_text.as_str()),
+                ("size", size_text.as_str()),
+            ],
+        )?;
+        let albums = response
+            .album_list2
+            .and_then(|list| list.album)
+            .unwrap_or_default();
+        Ok(albums
+            .into_iter()
+            .map(|album| {
+                let name = pick_name(album.name, album.title, "未知专辑");
+                let artist = album.artist.unwrap_or_default();
+                AlbumSummary {
+                    id: album.id,
+                    name,
+                    artist,
+                    artist_id: non_empty(album.artist_id),
+                    year: album.year.and_then(normalize_year),
+                    song_count: album.song_count.unwrap_or(0),
+                    cover_art_id: non_empty(album.cover_art),
+                }
+            })
+            .collect())
+    }
+
+    /// 拉取单张专辑及其中歌曲。
+    pub fn get_album(&self, id: &str) -> Result<AlbumDetail> {
+        let response = self.request("getAlbum", &[("id", id)])?;
+        let album = response
+            .album
+            .ok_or_else(|| NavidromeError::new(NavidromeErrorKind::Parse, "响应缺少 album 字段"))?;
+        let album_id = non_empty(album.id).unwrap_or_else(|| id.to_string());
+        let name = pick_name(album.name, album.title, "未知专辑");
+        let album_artist = album.artist.unwrap_or_default();
+        let album_artist_id = non_empty(album.artist_id);
+        let cover_art_id = non_empty(album.cover_art);
+        let songs = album
+            .song
+            .unwrap_or_default()
+            .into_iter()
+            .map(|song| {
+                let artist = non_empty(song.artist)
+                    .unwrap_or_else(|| album_artist.clone());
+                let artist_id = non_empty(song.artist_id)
+                    .or_else(|| album_artist_id.clone());
+                let album_name =
+                    non_empty(song.album).unwrap_or_else(|| name.clone());
+                let song_album_id =
+                    non_empty(song.album_id).unwrap_or_else(|| album_id.clone());
+                SongDetail {
+                    id: song.id,
+                    title: non_empty(song.title).unwrap_or_else(|| "未知歌曲".to_string()),
+                    artist,
+                    artist_id,
+                    album: album_name,
+                    album_id: Some(song_album_id),
+                    duration_secs: duration_secs(song.duration),
+                    track_number: song.track.filter(|track| *track > 0),
+                    disc_number: song.disc_number.filter(|disc| *disc > 0),
+                    cover_art_id: non_empty(song.cover_art)
+                        .or_else(|| cover_art_id.clone()),
+                }
+            })
+            .collect::<Vec<_>>();
+        let song_count = album.song_count.unwrap_or(songs.len() as u32);
+        Ok(AlbumDetail {
+            id: album_id,
+            name,
+            artist: album_artist,
+            artist_id: album_artist_id,
+            year: album.year.and_then(normalize_year),
+            song_count,
+            cover_art_id,
+            songs,
+        })
+    }
+
+    fn build_url(&self, endpoint: &str, extra: &[(&str, &str)]) -> String {
+        let salt = make_salt();
+        let token = md5_hex(&format!("{}{}", self.password, salt));
+        let mut params: Vec<(&str, &str)> = vec![
+            ("u", self.username.as_str()),
+            ("t", token.as_str()),
+            ("s", salt.as_str()),
+            ("v", API_VERSION),
+            ("c", CLIENT_NAME),
+            ("f", "json"),
+        ];
+        params.extend_from_slice(extra);
+
+        let mut url = format!("{}/rest/{}.view?", self.base_url, endpoint);
+        for (index, (key, value)) in params.iter().enumerate() {
+            if index > 0 {
+                url.push('&');
+            }
+            url.push_str(&encode_query_component(key));
+            url.push('=');
+            url.push_str(&encode_query_component(value));
+        }
+        url
+    }
+
+    fn request(&self, endpoint: &str, extra: &[(&str, &str)]) -> Result<SubsonicResponse> {
+        let url = self.build_url(endpoint, extra);
+        let response = self
+            .agent
+            .get(&url)
+            .call()
+            .map_err(map_ureq_error)?;
+        let envelope: Envelope = response.into_json().map_err(|error| {
+            NavidromeError::new(
+                NavidromeErrorKind::Parse,
+                format!("服务器返回的内容不是有效的 Subsonic JSON：{error}"),
+            )
+        })?;
+        let response = envelope.response;
+        if response.status.eq_ignore_ascii_case("ok") {
+            Ok(response)
+        } else {
+            let (code, message) = response
+                .error
+                .map(|error| (error.code, error.message))
+                .unwrap_or((0, "服务器未提供错误详情".to_string()));
+            Err(map_subsonic_error(code, &message))
+        }
+    }
+}
+
+/// 规范化用户输入的服务器地址：补全 `http://`、去掉末尾 `/`、校验协议与主机名。
+pub fn normalize_server_url(input: &str) -> Result<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(NavidromeError::new(
+            NavidromeErrorKind::InvalidUrl,
+            "服务器地址不能为空",
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err(NavidromeError::new(
+            NavidromeErrorKind::InvalidUrl,
+            "服务器地址中不能包含空格",
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate).map_err(|_| {
+        NavidromeError::new(
+            NavidromeErrorKind::InvalidUrl,
+            "服务器地址格式不正确，例如 http://navidrome.example.com:4533",
+        )
+    })?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(NavidromeError::new(
+            NavidromeErrorKind::InvalidUrl,
+            "服务器地址只支持 http:// 或 https://",
+        ));
+    }
+    if parsed.host_str().unwrap_or("").is_empty() {
+        return Err(NavidromeError::new(
+            NavidromeErrorKind::InvalidUrl,
+            "服务器地址缺少主机名或 IP",
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(NavidromeError::new(
+            NavidromeErrorKind::InvalidUrl,
+            "服务器地址不要包含 ? 查询参数或 # 片段",
+        ));
+    }
+    Ok(candidate.trim_end_matches('/').to_string())
+}
+
+fn make_salt() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    format!("{:016x}{:08x}{:06x}", nanos, count as u32, pid & 0x00ff_ffff)
+}
+
+pub(crate) fn md5_hex(input: &str) -> String {
+    let mut digest = Md5::new();
+    digest.update(input.as_bytes());
+    let result = digest.finalize();
+    let mut out = String::with_capacity(32);
+    for byte in result {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+fn pick_name(name: Option<String>, title: Option<String>, fallback: &str) -> String {
+    non_empty(name)
+        .or_else(|| non_empty(title))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn normalize_year(year: i32) -> Option<u32> {
+    if (1000..=9999).contains(&year) {
+        Some(year as u32)
+    } else {
+        None
+    }
+}
+
+fn duration_secs(duration: Option<f64>) -> u32 {
+    duration
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| value.round().min(u32::MAX as f64) as u32)
+        .unwrap_or(0)
+}
+
+fn map_ureq_error(error: ureq::Error) -> NavidromeError {
+    match error {
+        ureq::Error::Status(code, response) => NavidromeError::new(
+            NavidromeErrorKind::Network,
+            format!("服务器返回 HTTP {} {}", code, response.status_text()),
+        ),
+        ureq::Error::Transport(transport) => {
+            let raw = transport.to_string();
+            let lower = raw.to_ascii_lowercase();
+            let message = if lower.contains("timed out") || lower.contains("timeout") {
+                "连接超时，请检查 Navidrome 服务器是否在线、地址和端口是否正确".to_string()
+            } else if lower.contains("dns") || lower.contains("failed to lookup") {
+                format!("无法解析服务器地址，请检查地址是否正确：{raw}")
+            } else if lower.contains("refused") {
+                format!("无法连接到服务器（连接被拒绝），请确认 Navidrome 正在运行且端口正确：{raw}")
+            } else {
+                format!("网络请求失败：{raw}")
+            };
+            NavidromeError::new(NavidromeErrorKind::Network, message)
+        }
+    }
+}
+
+pub(crate) fn map_subsonic_error(code: i32, server_message: &str) -> NavidromeError {
+    let server_message = server_message.trim();
+    let (kind, message) = match code {
+        40 => (
+            NavidromeErrorKind::Auth,
+            "用户名或密码错误".to_string(),
+        ),
+        41 => (
+            NavidromeErrorKind::Auth,
+            "服务器不支持 token 认证（请确认是 Navidrome / OpenSubsonic 服务）".to_string(),
+        ),
+        50 => (
+            NavidromeErrorKind::Auth,
+            "该账号没有权限访问此内容".to_string(),
+        ),
+        60 => (
+            NavidromeErrorKind::Auth,
+            "服务器提示试用期已结束".to_string(),
+        ),
+        70 => (
+            NavidromeErrorKind::Api,
+            "请求的数据不存在（曲库可能已变化，请重新同步）".to_string(),
+        ),
+        10 => (
+            NavidromeErrorKind::Api,
+            "请求缺少必要参数（客户端请求构造错误，请反馈日志）".to_string(),
+        ),
+        20 | 30 => (
+            NavidromeErrorKind::Api,
+            format!("客户端与服务器 API 版本不兼容：{server_message}"),
+        ),
+        _ => (
+            NavidromeErrorKind::Api,
+            if server_message.is_empty() {
+                format!("Navidrome 返回错误（代码 {code}）")
+            } else {
+                format!("Navidrome 返回错误（代码 {code}）：{server_message}")
+            },
+        ),
+    };
+    NavidromeError::new(kind, message)
+}
+
+// ---------- Subsonic JSON 响应结构 ----------
+
+#[derive(Debug, Deserialize)]
+struct Envelope {
+    #[serde(rename = "subsonic-response")]
+    response: SubsonicResponse,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubsonicResponse {
+    status: String,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(rename = "type", default)]
+    server_type: Option<String>,
+    #[serde(rename = "serverVersion", default)]
+    server_version: Option<String>,
+    #[serde(rename = "openSubsonic", default)]
+    open_subsonic: bool,
+    #[serde(default)]
+    error: Option<SubsonicErrorJson>,
+    #[serde(rename = "albumList2", default)]
+    album_list2: Option<AlbumList2Json>,
+    #[serde(default)]
+    album: Option<AlbumJson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubsonicErrorJson {
+    code: i32,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AlbumList2Json {
+    #[serde(default)]
+    album: Option<Vec<AlbumSummaryJson>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AlbumSummaryJson {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(rename = "artistId", default)]
+    artist_id: Option<String>,
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(rename = "songCount", default)]
+    song_count: Option<u32>,
+    #[serde(rename = "coverArt", default)]
+    cover_art: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AlbumJson {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(rename = "artistId", default)]
+    artist_id: Option<String>,
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(rename = "songCount", default)]
+    song_count: Option<u32>,
+    #[serde(rename = "coverArt", default)]
+    cover_art: Option<String>,
+    #[serde(default)]
+    song: Option<Vec<SongJson>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SongJson {
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(rename = "artistId", default)]
+    artist_id: Option<String>,
+    #[serde(default)]
+    album: Option<String>,
+    #[serde(rename = "albumId", default)]
+    album_id: Option<String>,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    track: Option<u32>,
+    #[serde(rename = "discNumber", default)]
+    disc_number: Option<u32>,
+    #[serde(rename = "coverArt", default)]
+    cover_art: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn spawn_mock_server(responses: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut buffer = [0u8; 8192];
+                let count = stream.read(&mut buffer).unwrap_or(0);
+                requests.push(String::from_utf8_lossy(&buffer[..count]).to_string());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            requests
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[test]
+    fn md5_matches_known_vector() {
+        assert_eq!(md5_hex("abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(md5_hex(""), "d41d8cd98f00b204e9800998ecf8427e");
+    }
+
+    #[test]
+    fn normalize_url_adds_scheme_and_trims_slash() {
+        assert_eq!(
+            normalize_server_url(" navidrome.example.com:4533/ ").unwrap(),
+            "http://navidrome.example.com:4533"
+        );
+        assert_eq!(
+            normalize_server_url("https://music.example.com/navidrome/").unwrap(),
+            "https://music.example.com/navidrome"
+        );
+        assert!(normalize_server_url("").is_err());
+        assert!(normalize_server_url("http://host/?a=1").is_err());
+        assert!(normalize_server_url("http://a b:4533").is_err());
+    }
+
+    #[test]
+    fn query_contains_token_auth_and_encoding() {
+        let client = NavidromeClient::new("http://127.0.0.1:4533/", "demo user&1", "secret").unwrap();
+        let url = client.build_url("getAlbum", &[("id", "al-1 /?")]);
+        assert!(url.starts_with("http://127.0.0.1:4533/rest/getAlbum.view?"));
+        assert!(url.contains("u=demo%20user%261"));
+        assert!(url.contains("v=1.16.1"));
+        assert!(url.contains("c=MusicOne"));
+        assert!(url.contains("f=json"));
+        assert!(url.contains("id=al-1%20%2F%3F"));
+        assert!(!url.contains("secret"));
+
+        let salt = url
+            .split("&s=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        let expected_token = md5_hex(&format!("secret{salt}"));
+        assert!(url.contains(&format!("t={expected_token}")));
+    }
+
+    #[test]
+    fn ping_success_parses_server_info() {
+        let (base, handle) = spawn_mock_server(vec![
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.66.0 (759695ae)","openSubsonic":true}}"#,
+        ]);
+        let client = NavidromeClient::new(&base, "demo", "pass").unwrap();
+        let info = client.ping().unwrap();
+        assert_eq!(info.server_type, "navidrome");
+        assert_eq!(info.server_version, "0.66.0 (759695ae)");
+        assert_eq!(info.api_version, "1.16.1");
+        assert!(info.open_subsonic);
+        let requests = handle.join().unwrap();
+        assert!(requests[0].starts_with("GET /rest/ping.view?"));
+    }
+
+    #[test]
+    fn ping_failure_maps_auth_error() {
+        let (base, handle) = spawn_mock_server(vec![
+            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","serverVersion":"0.66.0 (759695ae)","openSubsonic":true,"error":{"code":40,"message":"Wrong username or password"}}}"#,
+        ]);
+        let client = NavidromeClient::new(&base, "demo", "wrong").unwrap();
+        let error = client.ping().unwrap_err();
+        assert_eq!(error.kind, NavidromeErrorKind::Auth);
+        assert_eq!(error.message, "用户名或密码错误");
+        let _ = handle.join().unwrap();
+    }
+
+    #[test]
+    fn album_list_and_detail_parse_with_tolerant_fields() {
+        let (base, handle) = spawn_mock_server(vec![
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","albumList2":{"album":[{"id":"al-1","name":"叶惠美","artist":"周杰伦","artistId":"ar-1","year":2003,"songCount":2,"coverArt":"al-1_cover"},{"id":"al-2","title":"没有 artistId 的专辑","artist":"某人","songCount":1}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","album":{"id":"al-1","name":"叶惠美","artist":"周杰伦","artistId":"ar-1","year":2003,"songCount":2,"coverArt":"al-1_cover","song":[{"id":"s-1","title":"晴天","artist":"周杰伦","artistId":"ar-1","album":"叶惠美","albumId":"al-1","duration":269.4,"track":3,"discNumber":1,"coverArt":"al-1_cover"},{"id":"s-2","title":"  缺字段歌曲  ","duration":0}]}}}"#,
+        ]);
+        let client = NavidromeClient::new(&base, "demo", "pass").unwrap();
+
+        let albums = client.get_album_list(0, 500).unwrap();
+        assert_eq!(albums.len(), 2);
+        assert_eq!(albums[0].name, "叶惠美");
+        assert_eq!(albums[0].year, Some(2003));
+        assert_eq!(albums[0].artist_id.as_deref(), Some("ar-1"));
+        assert_eq!(albums[1].name, "没有 artistId 的专辑");
+        assert_eq!(albums[1].artist_id, None);
+        assert_eq!(albums[1].song_count, 1);
+
+        let detail = client.get_album("al-1").unwrap();
+        assert_eq!(detail.name, "叶惠美");
+        assert_eq!(detail.songs.len(), 2);
+        assert_eq!(detail.songs[0].duration_secs, 269);
+        assert_eq!(detail.songs[0].track_number, Some(3));
+        assert_eq!(detail.songs[0].disc_number, Some(1));
+        assert_eq!(detail.songs[1].title, "缺字段歌曲");
+        assert_eq!(detail.songs[1].artist, "周杰伦");
+        assert_eq!(detail.songs[1].album, "叶惠美");
+        assert_eq!(detail.songs[1].album_id.as_deref(), Some("al-1"));
+        assert_eq!(detail.songs[1].duration_secs, 0);
+        assert_eq!(detail.songs[1].cover_art_id.as_deref(), Some("al-1_cover"));
+
+        let requests = handle.join().unwrap();
+        assert!(requests[0].contains("/rest/getAlbumList2.view?"));
+        assert!(requests[0].contains("type=alphabetical"));
+        assert!(requests[0].contains("offset=0"));
+        assert!(requests[0].contains("size=500"));
+    }
+
+    #[test]
+    fn subsonic_missing_album_is_parse_error() {
+        let (base, handle) = spawn_mock_server(vec![
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+        ]);
+        let client = NavidromeClient::new(&base, "demo", "pass").unwrap();
+        let error = client.get_album("missing").unwrap_err();
+        assert_eq!(error.kind, NavidromeErrorKind::Parse);
+        let _ = handle.join().unwrap();
+    }
+
+    #[test]
+    fn subsonic_error_mapping_keeps_codes() {
+        assert_eq!(map_subsonic_error(40, "x").message, "用户名或密码错误");
+        assert_eq!(map_subsonic_error(70, "").kind, NavidromeErrorKind::Api);
+        assert!(map_subsonic_error(0, "boom").message.contains("boom"));
+    }
+}

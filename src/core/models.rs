@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// 曲库/音源类型。Batch 1 只用于数据模型和配置，Batch 2 起接入 Navidrome。
+/// 曲库/音源类型。Batch 2 接入 Navidrome，本地曲库在 Batch 2.5 接入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceKind {
@@ -14,11 +14,29 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             SourceKind::Local => "本地曲库",
             SourceKind::Navidrome => "Navidrome",
             SourceKind::LxMusic => "自定义音源",
+        }
+    }
+
+    /// 数据库中保存的稳定字符串标识。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceKind::Local => "local",
+            SourceKind::Navidrome => "navidrome",
+            SourceKind::LxMusic => "lxmusic",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "navidrome" => SourceKind::Navidrome,
+            "lxmusic" => SourceKind::LxMusic,
+            _ => SourceKind::Local,
         }
     }
 }
@@ -30,12 +48,15 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: String,
+    pub artist_id: Option<String>,
     pub album: String,
     pub album_id: Option<String>,
     pub duration_secs: u32,
     pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
     pub source: SourceKind,
-    pub cover_url: Option<String>,
+    /// Navidrome 的 coverArt 标识（本地曲库以后可存封面路径）。
+    pub cover_art_id: Option<String>,
 }
 
 impl Track {
@@ -50,9 +71,10 @@ pub struct Album {
     pub id: String,
     pub name: String,
     pub artist: String,
+    pub artist_id: Option<String>,
     pub year: Option<u32>,
     pub song_count: u32,
-    pub cover_url: Option<String>,
+    pub cover_art_id: Option<String>,
     pub source: SourceKind,
 }
 
@@ -98,5 +120,13 @@ mod tests {
         assert_eq!(format_duration(3661), "61:01");
         assert_eq!(format_position(74.9), "01:14");
         assert_eq!(format_position(f64::NAN), "00:00");
+    }
+
+    #[test]
+    fn source_kind_db_roundtrip() {
+        for kind in [SourceKind::Local, SourceKind::Navidrome, SourceKind::LxMusic] {
+            assert_eq!(SourceKind::from_db(kind.as_str()), kind);
+        }
+        assert_eq!(SourceKind::from_db("unknown"), SourceKind::Local);
     }
 }

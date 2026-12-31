@@ -1,0 +1,731 @@
+use gpui::{
+    AnyElement, Context, CursorStyle, Div, FontWeight, IntoElement, KeyDownEvent, MouseButton, div,
+    prelude::*, px, rgb,
+};
+
+use crate::core::{
+    clock,
+    config,
+    log,
+    models::SourceKind,
+    navidrome,
+    sync::{self, SyncStage},
+};
+use crate::ui::theme;
+
+use super::settings_form::SettingsField;
+use super::{MusicApp, NoticeKind, Operation, SettingsNotice, WorkerEvent};
+
+impl MusicApp {
+    // ---------- 生命周期与后台任务 ----------
+
+    /// 配置里已有完整连接信息与已保存密码、且本地没有缓存时，启动后自动同步一次。
+    pub(super) fn should_auto_sync(&self) -> bool {
+        self.tracks_are_demo
+            && self.library_stats.track_count == 0
+            && self.settings_form.effective_password().is_some()
+            && !self.settings_form.server_url.trim().is_empty()
+            && !self.settings_form.username.trim().is_empty()
+    }
+
+    pub(super) fn start_auto_sync(&mut self, cx: &mut Context<Self>) {
+        let raw_url = self.settings_form.server_url.trim().to_string();
+        let username = self.settings_form.username.trim().to_string();
+        let Some(password) = self.settings_form.effective_password() else {
+            return;
+        };
+        let server_url = match navidrome::normalize_server_url(&raw_url) {
+            Ok(url) => url,
+            Err(error) => {
+                log::warn(format!("自动同步未开始：{error}"));
+                self.notice = Some(SettingsNotice::error(format!("自动同步未开始：{error}")));
+                return;
+            }
+        };
+        log::info("检测到已保存连接且本地缓存为空，后台自动同步一次");
+        self.spawn_sync_worker(server_url, username, password, cx);
+    }
+
+    fn validated_connection_inputs(&mut self, cx: &mut Context<Self>) -> Option<(String, String, String)> {
+        let raw_url = self.settings_form.server_url.trim().to_string();
+        if raw_url.is_empty() {
+            self.notice = Some(SettingsNotice::error("请先填写 Navidrome 服务器地址"));
+            cx.notify();
+            return None;
+        }
+        let server_url = match navidrome::normalize_server_url(&raw_url) {
+            Ok(url) => url,
+            Err(error) => {
+                self.notice = Some(SettingsNotice::error(error.to_string()));
+                cx.notify();
+                return None;
+            }
+        };
+        let username = self.settings_form.username.trim().to_string();
+        if username.is_empty() {
+            self.notice = Some(SettingsNotice::error("请填写 Navidrome 用户名"));
+            cx.notify();
+            return None;
+        }
+        let Some(password) = self.settings_form.effective_password() else {
+            self.notice = Some(SettingsNotice::error("请输入 Navidrome 密码"));
+            cx.notify();
+            return None;
+        };
+        // 回填规范化后的地址与去空白用户名，方便用户确认实际使用的值。
+        self.settings_form.server_url = server_url.clone();
+        self.settings_form.username = username.clone();
+        Some((server_url, username, password))
+    }
+
+    pub(super) fn click_test_connection(&mut self, cx: &mut Context<Self>) {
+        if self.worker_busy.is_some() {
+            return;
+        }
+        let Some((server_url, username, password)) = self.validated_connection_inputs(cx) else {
+            return;
+        };
+        log::info(format!("测试 Navidrome 连接：{server_url}（用户 {username}）"));
+        let tx = self.worker_tx.clone();
+        let spawn = std::thread::Builder::new()
+            .name("navidrome-test".into())
+            .spawn(move || {
+                let result = sync::test_connection(&server_url, &username, &password);
+                let _ = tx.send(WorkerEvent::TestFinished(result));
+            });
+        match spawn {
+            Ok(_) => {
+                self.worker_busy = Some(Operation::Testing);
+                self.sync_progress = None;
+                self.notice = None;
+            }
+            Err(error) => {
+                log::warn(format!("启动连接测试线程失败：{error}"));
+                self.notice = Some(SettingsNotice::error(format!(
+                    "启动连接测试线程失败：{error}"
+                )));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn click_save_and_sync(&mut self, cx: &mut Context<Self>) {
+        if self.worker_busy.is_some() {
+            return;
+        }
+        let Some((server_url, username, password)) = self.validated_connection_inputs(cx) else {
+            return;
+        };
+
+        // 只有用户本次输入了新密码时才重新加密保存；留空沿用已保存密码。
+        if !self.settings_form.password.is_empty() {
+            if let Err(error) = self.credential_store.save_password(&password) {
+                log::warn(format!("保存密码失败：{error:#}"));
+                self.notice = Some(SettingsNotice::error(format!("保存密码失败：{error:#}")));
+                cx.notify();
+                return;
+            }
+            self.settings_form.mark_password_saved();
+            log::info("Navidrome 密码已使用 Windows DPAPI 加密保存");
+        }
+
+        self.config.navidrome.server_url = server_url.clone();
+        self.config.navidrome.username = username.clone();
+        self.config.active_source = SourceKind::Navidrome;
+        if let Err(error) = self.config.save_to(&config::config_path()) {
+            log::warn(format!("保存配置失败：{error:#}"));
+            self.notice = Some(SettingsNotice::error(format!("保存配置失败：{error:#}")));
+            cx.notify();
+            return;
+        }
+        log::info(format!("已保存 Navidrome 配置：{server_url}（用户 {username}）"));
+        self.spawn_sync_worker(server_url, username, password, cx);
+    }
+
+    fn spawn_sync_worker(
+        &mut self,
+        server_url: String,
+        username: String,
+        password: String,
+        cx: &mut Context<Self>,
+    ) {
+        let tx = self.worker_tx.clone();
+        let db_path = config::library_db_path();
+        log::info(format!("开始同步 Navidrome 曲库：{server_url}（用户 {username}）"));
+        let spawn = std::thread::Builder::new()
+            .name("navidrome-sync".into())
+            .spawn(move || {
+                let progress_tx = tx.clone();
+                let result = sync::sync_library(
+                    &server_url,
+                    &username,
+                    &password,
+                    &db_path,
+                    |progress| {
+                        let _ = progress_tx.send(WorkerEvent::SyncProgress(progress));
+                    },
+                );
+                let _ = tx.send(WorkerEvent::SyncFinished(result));
+            });
+        match spawn {
+            Ok(_) => {
+                self.worker_busy = Some(Operation::Syncing);
+                self.sync_progress = None;
+                self.notice = None;
+            }
+            Err(error) => {
+                log::warn(format!("启动同步线程失败：{error}"));
+                self.notice = Some(SettingsNotice::error(format!(
+                    "启动同步线程失败：{error}"
+                )));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_worker_event(&mut self, event: WorkerEvent, cx: &mut Context<Self>) {
+        match event {
+            WorkerEvent::TestFinished(result) => {
+                if self.worker_busy == Some(Operation::Testing) {
+                    self.worker_busy = None;
+                }
+                match result {
+                    Ok(info) => {
+                        let label = if info.server_type.is_empty() {
+                            "Navidrome".to_string()
+                        } else {
+                            info.server_type.clone()
+                        };
+                        let version = if info.server_version.is_empty() {
+                            "未知版本".to_string()
+                        } else {
+                            info.server_version.clone()
+                        };
+                        log::info(format!(
+                            "Navidrome 连接测试成功：{} {}（API {}）",
+                            label, version, info.api_version
+                        ));
+                        self.notice = Some(SettingsNotice::success(format!(
+                            "连接成功：{} {}（API {}）",
+                            label, version, info.api_version
+                        )));
+                    }
+                    Err(message) => {
+                        log::warn(format!("Navidrome 连接测试失败：{message}"));
+                        self.notice = Some(SettingsNotice::error(format!(
+                            "连接测试失败：{message}"
+                        )));
+                    }
+                }
+                cx.notify();
+            }
+            WorkerEvent::SyncProgress(progress) => {
+                if self.worker_busy == Some(Operation::Syncing) {
+                    self.sync_progress = Some(progress);
+                    cx.notify();
+                }
+            }
+            WorkerEvent::SyncFinished(result) => {
+                self.worker_busy = None;
+                self.sync_progress = None;
+                match result {
+                    Ok(summary) => {
+                        log::info(format!(
+                            "Navidrome 同步完成：{} 首歌曲，{} 张专辑，{} 位艺术家，服务器版本 {}",
+                            summary.track_count,
+                            summary.album_count,
+                            summary.artist_count,
+                            summary.server_info.server_version
+                        ));
+                        if self.config.active_source != SourceKind::Navidrome {
+                            self.config.active_source = SourceKind::Navidrome;
+                            if let Err(error) = self.config.save_to(&config::config_path()) {
+                                log::warn(format!("保存配置失败：{error:#}"));
+                            }
+                        }
+                        if self.reload_library_from_cache(cx) {
+                            self.notice = Some(SettingsNotice::success(format!(
+                                "同步完成：{} 首歌曲 · {} 张专辑 · {} 位艺术家",
+                                summary.track_count, summary.album_count, summary.artist_count
+                            )));
+                        } else {
+                            self.notice = Some(SettingsNotice::error(
+                                "同步完成但读取本地缓存失败，请查看日志",
+                            ));
+                        }
+                    }
+                    Err(message) => {
+                        log::warn(format!("Navidrome 同步失败：{message}"));
+                        self.notice = Some(SettingsNotice::error(format!("同步失败：{message}")));
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    // ---------- 输入框事件 ----------
+
+    fn focus_field(&mut self, field: SettingsField, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.field_focus[field.index()].focus(window, cx);
+        self.settings_form.focused = Some(field);
+        cx.notify();
+    }
+
+    pub(super) fn handle_settings_key(
+        &mut self,
+        field: SettingsField,
+        event: &KeyDownEvent,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+
+        if modifiers.control && key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                // 单行输入框：把换行替换为空格，避免粘贴多行文本破坏显示。
+                let single_line = text.replace(['\r', '\n'], " ");
+                self.settings_form.insert_text(field, &single_line);
+                cx.notify();
+            }
+            return;
+        }
+        if key == "tab" {
+            let next = if modifiers.shift {
+                field.previous()
+            } else {
+                field.next()
+            };
+            self.focus_field(next, window, cx);
+            return;
+        }
+        if key == "enter" {
+            if self.worker_busy.is_none() {
+                self.click_save_and_sync(cx);
+            }
+            return;
+        }
+        if key == "escape" {
+            self.settings_form.focused = None;
+            window.blur(cx);
+            cx.notify();
+            return;
+        }
+        if key == "backspace" {
+            if !modifiers.control && !modifiers.alt {
+                self.settings_form.backspace(field);
+                cx.notify();
+            }
+            return;
+        }
+        if key == "delete" || key == "home" || key == "end" || key == "left" || key == "right" {
+            return;
+        }
+        if modifiers.control || modifiers.alt {
+            return;
+        }
+
+        // 正常字符优先使用平台产生的 key_char（已处理 Shift 与符号）；
+        // 个别平台缺失 key_char 时，对单字符按键做兜底。
+        let typed = event.keystroke.key_char.clone().or_else(|| {
+            if key == "space" {
+                Some(" ".to_string())
+            } else {
+                let mut chars = key.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) if ch.is_ascii_graphic() => {
+                        if modifiers.shift {
+                            Some(ch.to_ascii_uppercase().to_string())
+                        } else {
+                            Some(ch.to_string())
+                        }
+                    }
+                    _ => None,
+                }
+            }
+        });
+        if let Some(text) = typed {
+            if !text.is_empty() {
+                self.settings_form.insert_text(field, &text);
+                cx.notify();
+            }
+        }
+    }
+
+    // ---------- 设置页渲染 ----------
+
+    pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let connection_card = self.render_connection_card(cx);
+        let app_card = settings_card("外观与播放")
+            .child(setting_row("主题", "深色（Batch 2 仍只提供深色）"))
+            .child(setting_row("默认音量", format!("{:.0}%", self.config.volume)))
+            .child(setting_row("界面框架", "GPUI 0.3.0"))
+            .child(setting_row("音频内核", "libmpv（Batch 3 接入播放）"))
+            .child(setting_row(
+                "曲库抽象",
+                "MusicSource · 本地 / Navidrome / 自定义音源",
+            ));
+
+        let paths_card = settings_card("文件位置")
+            .child(setting_row(
+                "配置文件",
+                config::config_path().display().to_string(),
+            ))
+            .child(setting_row(
+                "日志目录",
+                config::log_dir().display().to_string(),
+            ))
+            .child(setting_row(
+                "曲库缓存",
+                config::library_db_path().display().to_string(),
+            ))
+            .child(setting_row(
+                "密码凭据",
+                format!(
+                    "{}（Windows DPAPI 加密）",
+                    self.credential_store.path().display()
+                ),
+            ));
+
+        div()
+            .id("settings-scroll")
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(28.))
+            .pt(px(18.))
+            .pb(px(24.))
+            .gap(px(12.))
+            .child(connection_card)
+            .child(app_card)
+            .child(paths_card)
+            .into_any_element()
+    }
+
+    fn render_connection_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.worker_busy.is_some();
+        let hint = div()
+            .text_size(px(11.5))
+            .line_height(px(18.))
+            .text_color(rgb(theme::TEXT_MUTED))
+            .child("曲库来源为家用 NAS 上的 Navidrome（Subsonic API）。密码用 Windows DPAPI 加密后仅保存在本机，不写入配置文件；密码留空表示沿用已保存的密码。尚未同步真实曲库时，主界面继续显示 128 首预览歌曲。");
+
+        let inputs = div()
+            .mt(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(self.render_input_row(SettingsField::ServerUrl, cx))
+            .child(self.render_input_row(SettingsField::Username, cx))
+            .child(self.render_input_row(SettingsField::Password, cx));
+
+        let test_label = if self.worker_busy == Some(Operation::Testing) {
+            "测试中…"
+        } else {
+            "测试连接"
+        };
+        let test_button = div()
+            .id("settings-test-connection")
+            .h(px(36.))
+            .px(px(16.))
+            .rounded_lg()
+            .bg(rgb(theme::SURFACE_2))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.bg(rgb(theme::NAV_ACTIVE)))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(if busy {
+                theme::TEXT_MUTED
+            } else {
+                theme::TEXT
+            }))
+            .child(test_label)
+            .on_click(cx.listener(|this, _event, _window, cx| this.click_test_connection(cx)));
+
+        let save_label = if self.worker_busy == Some(Operation::Syncing) {
+            "同步中…"
+        } else {
+            "保存并同步"
+        };
+        let save_button = div()
+            .id("settings-save-sync")
+            .h(px(36.))
+            .px(px(18.))
+            .rounded_lg()
+            .bg(rgb(if busy {
+                theme::SURFACE_2
+            } else {
+                theme::ACCENT
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.bg(rgb(theme::ACCENT_HOVER)))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(if busy {
+                theme::TEXT_MUTED
+            } else {
+                0xFFFFFF
+            }))
+            .child(save_label)
+            .on_click(cx.listener(|this, _event, _window, cx| this.click_save_and_sync(cx)));
+
+        let buttons = div()
+            .mt(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(test_button)
+            .child(save_button);
+
+        let status_row = if let Some(text) = self.busy_text() {
+            Some(status_line(theme::WARNING, text))
+        } else {
+            self.notice
+                .as_ref()
+                .map(|notice| status_line(notice_color(notice.kind), notice.text.clone()))
+        };
+
+        let cache_text = if self.library_stats.track_count > 0 || self.library_stats.album_count > 0 {
+            format!(
+                "{} 首歌曲 · {} 张专辑 · {} 位艺术家",
+                self.library_stats.track_count,
+                self.library_stats.album_count,
+                self.library_stats.artist_count
+            )
+        } else {
+            "尚无缓存（主界面当前显示预览数据）".to_string()
+        };
+        let last_sync_text = match self.library_stats.last_sync_at {
+            Some(timestamp) => {
+                let base = clock::format_local_timestamp(timestamp);
+                match self.library_stats.server_version.as_deref() {
+                    Some(version) if !version.is_empty() => {
+                        format!("{base}（Navidrome {version}）")
+                    }
+                    _ => base,
+                }
+            }
+            None => "尚未同步".to_string(),
+        };
+        let password_text = if self.settings_form.has_saved_password() {
+            "已保存（Windows DPAPI 加密）"
+        } else {
+            "未保存"
+        };
+        let display_text = if self.tracks_are_demo {
+            format!("主界面正在显示 {} 首预览歌曲", self.tracks.len())
+        } else {
+            format!("主界面正在显示 Navidrome 缓存的 {} 首歌曲", self.tracks.len())
+        };
+
+        let details = div()
+            .mt(px(10.))
+            .pt(px(4.))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .flex()
+            .flex_col()
+            .child(setting_row("当前列表", display_text))
+            .child(setting_row("缓存概况", cache_text))
+            .child(setting_row("上次同步", last_sync_text))
+            .child(setting_row("密码状态", password_text));
+
+        let mut card = settings_card("Navidrome 连接")
+            .child(hint)
+            .child(inputs)
+            .child(buttons);
+        if let Some(row) = status_row {
+            card = card.child(row);
+        }
+        card.child(details).into_any_element()
+    }
+
+    fn render_input_row(&self, field: SettingsField, cx: &mut Context<Self>) -> AnyElement {
+        let focused = self.settings_form.focused == Some(field);
+        let display = self.settings_form.display_value(field);
+        let empty = display.is_empty();
+        let placeholder = self.settings_form.placeholder(field).to_string();
+        let focus_handle = self.field_focus[field.index()].clone();
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(18.))
+            .child(
+                div()
+                    .w(px(88.))
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(rgb(if focused {
+                        theme::TEXT_SECONDARY
+                    } else {
+                        theme::TEXT_MUTED
+                    }))
+                    .child(field.label()),
+            )
+            .child(
+                div()
+                    .id(field.element_id())
+                    .w(px(560.))
+                    .h(px(38.))
+                    .px(px(12.))
+                    .rounded_lg()
+                    .bg(rgb(theme::BG))
+                    .border_1()
+                    .border_color(rgb(if focused {
+                        theme::ACCENT
+                    } else {
+                        theme::BORDER
+                    }))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::IBeam)
+                    .track_focus(&focus_handle)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, window, cx| {
+                            this.focus_field(field, window, cx)
+                        }),
+                    )
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        this.handle_settings_key(field, event, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(rgb(if empty {
+                                theme::TEXT_MUTED
+                            } else {
+                                theme::TEXT
+                            }))
+                            .child(if empty { placeholder } else { display }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn busy_text(&self) -> Option<String> {
+        let operation = self.worker_busy?;
+        match operation {
+            Operation::Testing => Some("正在测试连接…".to_string()),
+            Operation::Syncing => match self.sync_progress.as_ref() {
+                None => Some("正在启动同步任务…".to_string()),
+                Some(progress) => Some(match progress.stage {
+                    SyncStage::Connecting => "正在连接并验证 Navidrome…".to_string(),
+                    SyncStage::ListingAlbums => {
+                        if progress.total == 0 {
+                            format!("正在读取专辑列表（已发现 {} 张）…", progress.current)
+                        } else {
+                            format!("已发现 {} 张专辑，准备同步…", progress.total)
+                        }
+                    }
+                    SyncStage::FetchingAlbums => {
+                        if progress.total == 0 {
+                            "正在同步专辑…".to_string()
+                        } else {
+                            format!(
+                                "正在同步专辑 {}/{} …",
+                                progress.current.min(progress.total),
+                                progress.total
+                            )
+                        }
+                    }
+                    SyncStage::WritingCache => "正在写入本地缓存…".to_string(),
+                }),
+            },
+        }
+    }
+}
+
+fn notice_color(kind: NoticeKind) -> u32 {
+    match kind {
+        NoticeKind::Success => theme::SUCCESS,
+        NoticeKind::Error => theme::DANGER,
+    }
+}
+
+fn status_line(color: u32, text: String) -> AnyElement {
+    div()
+        .mt(px(12.))
+        .flex()
+        .items_start()
+        .gap(px(8.))
+        .child(
+            div()
+                .mt(px(5.))
+                .size(px(6.))
+                .flex_none()
+                .rounded_full()
+                .bg(rgb(color)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(text),
+        )
+        .into_any_element()
+}
+
+fn settings_card(title: &'static str) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .rounded_xl()
+        .bg(rgb(theme::SURFACE))
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .px(px(18.))
+        .py(px(14.))
+        .child(
+            div()
+                .pb(px(8.))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(title),
+        )
+}
+
+fn setting_row(label: &'static str, value: impl Into<String>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(24.))
+        .py(px(5.))
+        .child(
+            div()
+                .w(px(88.))
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(12.5))
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(value.into()),
+        )
+}

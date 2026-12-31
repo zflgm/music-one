@@ -2,7 +2,7 @@
 
 纯听歌的 Windows 桌面音乐客户端，基于 **Rust + GPUI + libmpv**，界面风格简洁，默认深色主题。
 
-![Music One 主界面](docs/screenshots/batch1-main.png)
+![Music One 全部歌曲页](docs/screenshots/batch2-songs.png)
 
 ## 当前进度
 
@@ -10,14 +10,15 @@
 | --- | --- | --- |
 | Batch 0 | 技术验证（GPUI + libmpv） | ✅ 已完成 |
 | Batch 1 | 正式工程骨架 + 深色界面壳（模拟数据） | ✅ 已完成 |
-| Batch 2 | 连接 Navidrome（Subsonic API / SQLite 缓存 / 凭据存储） | ⏳ 待开始 |
-| Batch 3 | 真正听歌（libmpv 播放、队列、自动下一首、seek、音量） | 计划中 |
+| Batch 2 | 连接 Navidrome（Subsonic API / SQLite 缓存 / 凭据存储） | ✅ 已完成（mock 全流程验证；真实凭据待用户设置页输入确认） |
+| Batch 2.5 | 本地曲库（本地文件夹扫描与浏览） | 计划中 |
+| Batch 3 | 真正听歌（libmpv 播放、队列、自动下一首、seek、音量） | 下一步 |
 | Batch 4 | 曲库功能（搜索、专辑/艺术家页、歌单、收藏、scrobble） | 计划中 |
 | Batch 5 | 听歌体验（封面缓存、本地歌词、浅色主题、快捷键、托盘、媒体键、迷你模式） | 计划中 |
 | Batch 5.5 | LX Music 兼容自定义音源（独立模式，需单独评估） | 计划中 |
 | Batch 6 | 打包交付（安装包或绿色版 + `libmpv-2.dll`、图标、README） | 计划中 |
 
-详细自测记录见 [docs/BATCH1_REPORT.md](docs/BATCH1_REPORT.md)。
+详细自测记录见 [docs/BATCH1_REPORT.md](docs/BATCH1_REPORT.md)、[docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)。
 
 ## 曲库与音源
 
@@ -32,7 +33,10 @@
 - Rust 1.101.0（`x86_64-pc-windows-msvc`，edition 2024）
 - UI：`gpui = "=0.3.0"`、`gpui_platform = "=0.3.0"`（纯 GPUI 自绘，不引入组件库）
 - 音频内核：`libmpv2 = "=7.0.1"` + `vendor/mpv/libmpv-2.dll`
-- 配置：JSON（`%APPDATA%\MusicOne\config.json`，可用 `MUSIC_ONE_HOME` 覆盖）
+- 配置：JSON（`%APPDATA%\MusicOne\config.json`，可用 `MUSIC_ONE_HOME` 覆盖），不含密码
+- 密码存储：Windows DPAPI 加密（`%APPDATA%\MusicOne\credential.dat`）
+- 曲库缓存：SQLite（`rusqlite` bundled，WAL，`%APPDATA%\MusicOne\library.db`）
+- 网络：`ureq`（Subsonic API，salt + MD5 token 认证）
 - 日志：单一文件 `logs/music-one.log`
 
 ## 目录结构
@@ -46,8 +50,12 @@ music-one/
 ├─ scripts/run-dev.ps1                             开发编译并启动
 ├─ src/
 │  ├─ core/        配置、日志、数据模型、曲库抽象、模拟数据
+│  │               navidrome.rs（Subsonic API）、sync.rs（同步编排）、
+│  │               library.rs（SQLite 缓存）、credential.rs（DPAPI）、clock.rs
 │  ├─ player/      PlaybackEngine trait 与 MockEngine
 │  └─ ui/          主题、图标、GPUI 界面
+│     ├─ app.rs                应用状态协调层
+│     └─ app/                  sidebar / views / player_bar / settings / settings_form
 ├─ vendor/mpv/     libmpv 头文件、导入库与 libmpv-2.dll
 └─ .cargo/config.toml
 ```
@@ -84,9 +92,20 @@ cargo test --offline
 - 配置读写与损坏备份重建；日志写入单一文件。
 - 原生标题栏通过 Windows DWM 设为深色，与应用配色一致。
 
+## Batch 2 已实现
+
+- **设置页 Navidrome 连接区**：服务器地址、用户名、密码三个可编辑输入框（支持点击聚焦、Tab 切换、粘贴、Enter 提交、密码掩码）；说明文字与“测试连接 / 保存并同步”按钮；成功后展示缓存统计、上次同步时间、服务器版本与密码状态。
+- **真实认证与测试连接**：Subsonic salt + MD5 token；中文错误提示（如用户名或密码错误）。
+- **全量同步与 SQLite 缓存**：分页拉取专辑列表并逐张获取详情，事务化写入 `artists` / `albums` / `tracks` / `meta`；同步进度实时显示，失败不破坏旧缓存。
+- **密码安全**：Windows DPAPI 加密保存，配置文件与日志不出现密码。
+- **全部歌曲页展示真实曲库**：同步完成后列表、歌曲数、侧栏状态卡切到 Navidrome 缓存；重启离线读取缓存；无缓存时保留 128 首预览歌曲，不显示空状态；有已保存连接且无缓存时启动后台自动同步。
+- **模块化拆分**：`ui/app.rs` 仅保留状态协调，页面拆分到 `ui/app/` 下独立模块。
+- 自动化测试 28 项全部通过，编译 0 警告；mock Navidrome 全流程实机验证通过，详见 [docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)。
+
 ## 说明
 
-- Batch 1 的播放是 `MockEngine` 模拟进度，不加载真实音频；Batch 3 接入 libmpv 播放。
+- 当前播放是 `MockEngine` 模拟进度，不加载真实音频；Batch 3 接入 libmpv 播放并加载 Subsonic `stream` 音频链接。
 - 顶部搜索框目前只是样式，不接收输入；Batch 4 实现真实搜索。
+- 专辑 / 艺术家 / 歌单 / 收藏 / 队列页在 Batch 2 仍是占位页；歌单、收藏、搜索等在 Batch 4 实现。
 - `vendor/mpv/libmpv-2.dll`（约 117 MB）超出 GitHub 单文件限制，不纳入 Git；本地保留在 `vendor/mpv/`，后续可在 Release 或文档中提供下载方式。
 - 当前没有 Git 远端仓库；等正式发版时再建 GitHub 仓库并推送。

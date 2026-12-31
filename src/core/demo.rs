@@ -51,12 +51,14 @@ pub fn demo_tracks() -> Vec<Track> {
             id: format!("demo-{:04}", index + 1),
             title: format!("{title}{edition}"),
             artist: artist.to_string(),
+            artist_id: None,
             album: album.to_string(),
             album_id: None,
             duration_secs: duration,
             track_number: Some((index % 12 + 1) as u32),
+            disc_number: None,
             source: SourceKind::Local,
-            cover_url: None,
+            cover_art_id: None,
         });
     }
     tracks

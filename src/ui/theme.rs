@@ -23,3 +23,7 @@ pub const ACCENT_DIM: u32 = 0x3A1720;
 pub const COVER_BG: u32 = 0x2B1820;
 pub const PROGRESS_TRACK: u32 = 0x2A303C;
 pub const KEYCAP_BG: u32 = 0x232936;
+
+pub const SUCCESS: u32 = 0x4ADE80;
+pub const DANGER: u32 = 0xF87171;
+pub const WARNING: u32 = 0xFBBF24;
