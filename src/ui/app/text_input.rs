@@ -75,17 +75,26 @@ pub(super) fn char_index_at_x(field: SettingsField, display: &str, x: f32) -> us
     char_count(display)
 }
 
-fn caret_element() -> AnyElement {
+fn caret_element(visible: bool) -> AnyElement {
     div()
         .flex_none()
         .w(px(1.5))
         .h(px(CARET_HEIGHT))
-        .bg(rgb(theme::ACCENT))
+        .bg(if visible {
+            rgb(theme::ACCENT)
+        } else {
+            rgba(0x00000000)
+        })
         .into_any_element()
 }
 
 /// 绘制输入框内部的文本、选区、输入法预编辑文本与光标。
-pub(super) fn render_field_content(field: SettingsField, form: &SettingsForm) -> AnyElement {
+/// `cursor_visible` 由主界面闪烁计时器控制；隐藏时仍保留占位宽度，避免文字左右抖动。
+pub(super) fn render_field_content(
+    field: SettingsField,
+    form: &SettingsForm,
+    cursor_visible: bool,
+) -> AnyElement {
     let focused = form.focused == Some(field);
     let display = form.display_value(field);
     let edit = form.edit(field);
@@ -101,7 +110,7 @@ pub(super) fn render_field_content(field: SettingsField, form: &SettingsForm) ->
 
     if display.is_empty() {
         if focused {
-            row = row.child(caret_element());
+            row = row.child(caret_element(cursor_visible));
         }
         return row
             .child(
@@ -142,7 +151,7 @@ pub(super) fn render_field_content(field: SettingsField, form: &SettingsForm) ->
 
     for (index, &position) in boundaries.iter().enumerate() {
         if position == cursor {
-            row = row.child(caret_element());
+            row = row.child(caret_element(cursor_visible));
         }
         let Some(&next) = boundaries.get(index + 1) else {
             break;
@@ -181,7 +190,8 @@ pub(super) fn render_field_content(field: SettingsField, form: &SettingsForm) ->
     row.into_any_element()
 }
 
-fn notify_field_changed(app: &MusicApp, field: SettingsField, window: &mut Window, cx: &mut Context<MusicApp>) {
+fn notify_field_changed(app: &mut MusicApp, field: SettingsField, window: &mut Window, cx: &mut Context<MusicApp>) {
+    app.reset_cursor_blink();
     let focus_handle = app.field_focus[field.index()].clone();
     window.notify_text_input_changed(&focus_handle);
     window.notify_text_selection_changed(&focus_handle);
@@ -228,6 +238,7 @@ impl EntityInputHandler for MusicApp {
             return;
         };
         self.settings_form.unmark(field);
+        self.reset_cursor_blink();
         let focus_handle = self.field_focus[field.index()].clone();
         window.notify_text_selection_changed(&focus_handle);
         cx.notify();

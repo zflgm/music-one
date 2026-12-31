@@ -192,6 +192,9 @@ pub struct MusicApp {
     worker_busy: Option<Operation>,
     sync_progress: Option<SyncProgress>,
     notice: Option<SettingsNotice>,
+    /// 输入框光标闪烁状态：输入/移动光标/聚焦后重置为可见，静置后每 ~600ms 翻转一次。
+    cursor_blink_visible: bool,
+    cursor_blink_at: Instant,
     worker_tx: Sender<WorkerEvent>,
     worker_rx: Receiver<WorkerEvent>,
 }
@@ -264,6 +267,8 @@ impl MusicApp {
             worker_busy: None,
             sync_progress: None,
             notice,
+            cursor_blink_visible: true,
+            cursor_blink_at: Instant::now(),
             worker_tx,
             worker_rx,
         };
@@ -307,10 +312,23 @@ impl MusicApp {
                     if was_playing || ended || app.engine.state().playing || had_events {
                         cx.notify();
                     }
+                    if app.settings_form.focused.is_some()
+                        && app.cursor_blink_at.elapsed() >= Duration::from_millis(530)
+                    {
+                        app.cursor_blink_visible = !app.cursor_blink_visible;
+                        app.cursor_blink_at = Instant::now();
+                        cx.notify();
+                    }
                 });
             }
         })
         .detach();
+    }
+
+    /// 重置光标闪烁计时并立即显示光标（聚焦、点击、按键、文本变化时调用）。
+    pub(super) fn reset_cursor_blink(&mut self) {
+        self.cursor_blink_visible = true;
+        self.cursor_blink_at = Instant::now();
     }
 
     pub(super) fn set_view(&mut self, view: NavView, cx: &mut Context<Self>) {

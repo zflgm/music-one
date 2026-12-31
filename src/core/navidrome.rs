@@ -149,7 +149,7 @@ impl NavidromeClient {
         let response = self.request(
             "getAlbumList2",
             &[
-                ("type", "alphabetical"),
+                ("type", "alphabeticalByName"),
                 ("offset", offset_text.as_str()),
                 ("size", size_text.as_str()),
             ],
@@ -697,7 +697,7 @@ mod tests {
 
         let requests = handle.join().unwrap();
         assert!(requests[0].contains("/rest/getAlbumList2.view?"));
-        assert!(requests[0].contains("type=alphabetical"));
+        assert!(requests[0].contains("type=alphabeticalByName"));
         assert!(requests[0].contains("offset=0"));
         assert!(requests[0].contains("size=500"));
     }

@@ -276,6 +276,7 @@ impl MusicApp {
         let focus_handle = self.field_focus[field.index()].clone();
         focus_handle.focus(window, cx);
         self.settings_form.focus(field);
+        self.reset_cursor_blink();
         window.notify_text_selection_changed(&focus_handle);
         cx.notify();
     }
@@ -290,6 +291,7 @@ impl MusicApp {
         let focus_handle = self.field_focus[field.index()].clone();
         focus_handle.focus(window, cx);
         self.settings_form.focus(field);
+        self.reset_cursor_blink();
         if event.click_count >= 2 {
             self.settings_form.select_all(field);
         } else if let Some(bounds) = self.field_bounds[field.index()].borrow().clone() {
@@ -339,6 +341,7 @@ impl MusicApp {
         }
         if key == "escape" {
             self.settings_form.blur();
+            self.reset_cursor_blink();
             window.blur(cx);
             cx.notify();
             cx.stop_propagation();
@@ -420,6 +423,7 @@ impl MusicApp {
             return;
         }
 
+        self.reset_cursor_blink();
         let focus_handle = self.field_focus[field.index()].clone();
         if text_changed {
             window.notify_text_input_changed(&focus_handle);
@@ -632,7 +636,7 @@ impl MusicApp {
     fn render_input_row(&self, field: SettingsField, cx: &mut Context<Self>) -> AnyElement {
         let focused = self.settings_form.focused == Some(field);
         let focus_handle = self.field_focus[field.index()].clone();
-        let content = render_field_content(field, &self.settings_form);
+        let content = render_field_content(field, &self.settings_form, self.cursor_blink_visible);
         let input_canvas = register_input_canvas(self, field, cx);
 
         div()

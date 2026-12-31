@@ -91,6 +91,8 @@
   - 实现 `EntityInputHandler` 并通过 `window.handle_input` 接入系统字符输入。
   - 地址/用户名/密码是纯 ASCII 字段，这三个字段关闭平台 IME 组合（中文仍可粘贴），避免中文输入法开启时吞掉 `Ctrl+A/C/V`、方向键和 `Delete`。
 - **验证**：34 个单测通过；在隔离数据目录实机验证直接输入、`Backspace/Delete`、`Home/End`、`Ctrl+A`、替换选区、`Ctrl+C/X/V`、`Shift` 选区、双击全选、长文本滚动、密码掩码与 Tab 切换。
+- **光标闪烁**：主界面 200ms ticker 中按约 530ms 翻转输入框光标可见性；聚焦、点击、按键、粘贴与文本变化时重置为可见。
+- **真实 Navidrome 同步修复**：Navidrome 0.66.0 的 `getAlbumList2` 不接受 `type=alphabetical`（返回 `type 'alphabetical' not implemented`，该值只属于旧版 `getAlbumList`），已改为合法值 `alphabeticalByName`；实机同步成功（4991 首歌曲、2986 张专辑、1097 位艺术家，服务器 0.66.0）。
 
 ## 5. 已知限制与待办
 
