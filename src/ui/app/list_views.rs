@@ -4,16 +4,43 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, IntoElement, Stateful, div, prelude::*, px, rgb,
-    uniform_list,
+    AnyElement, Context, CursorStyle, Div, FontWeight, IntoElement, MouseButton, MouseDownEvent,
+    Render, Stateful, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::core::clock;
+use crate::core::models::Playlist;
 use crate::ui::{icons, theme};
 
+use super::overlays::PlaylistSortDraft;
 use super::{DetailView, MusicApp, NavView};
 
 const TRACK_ROW_HEIGHT: f32 = 44.0;
+
+#[derive(Clone)]
+struct PlaylistDrag {
+    from: usize,
+}
+
+struct DragGhost {
+    title: String,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.))
+            .py(px(7.))
+            .rounded_lg()
+            .bg(rgb(theme::SURFACE_2()))
+            .border_1()
+            .border_color(rgb(theme::ACCENT()))
+            .shadow_lg()
+            .text_size(px(12.5))
+            .text_color(rgb(theme::TEXT()))
+            .child(self.title.clone())
+    }
+}
 
 // ---------- 队列行内操作按钮 ----------
 
@@ -50,6 +77,43 @@ fn queue_action_button(
         .child(glyph)
 }
 
+fn toolbar_button(id: &'static str, label: String, enabled: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(30.))
+        .px(px(11.))
+        .rounded_lg()
+        .bg(rgb(if enabled {
+            theme::SURFACE()
+        } else {
+            theme::SURFACE_2()
+        }))
+        .border_1()
+        .border_color(rgb(theme::BORDER()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.))
+        .text_color(rgb(if enabled {
+            theme::TEXT_SECONDARY()
+        } else {
+            theme::TEXT_MUTED()
+        }))
+        .cursor(if enabled {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::Arrow
+        })
+        .hover(move |style| {
+            if enabled {
+                style.bg(rgb(theme::SURFACE_2())).text_color(rgb(theme::TEXT()))
+            } else {
+                style
+            }
+        })
+        .child(label)
+}
+
 impl MusicApp {
     // ---------- 通用组件 ----------
 
@@ -81,8 +145,20 @@ impl MusicApp {
         indices: Vec<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_track_list_with_playlist(id, indices, None, cx)
+    }
+
+    /// 额外携带歌单上下文（歌单 ID + 每行在服务端歌单中的位置下标），用于歌单详情。
+    fn render_track_list_with_playlist(
+        &self,
+        id: &'static str,
+        indices: Vec<usize>,
+        playlist_ctx: Option<(String, Vec<usize>)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let count = indices.len();
         let indices = Arc::new(indices);
+        let playlist_ctx = playlist_ctx.map(Arc::new);
         let list = uniform_list(
             id,
             count,
@@ -99,7 +175,20 @@ impl MusicApp {
                     let is_favorite = this.favorites.contains(&track.id);
                     let row_entity = entity.clone();
                     let indices_for_click = indices.clone();
+                    let indices_for_menu = indices.clone();
                     let heart_entity = entity.clone();
+                    let menu_entity = entity.clone();
+                    let remove_entity = entity.clone();
+                    let playlist_remove: Option<(String, usize)> = playlist_ctx.as_ref().map(|ctx| {
+                        let position = ctx
+                            .1
+                            .get(local_index)
+                            .copied()
+                            .unwrap_or(local_index);
+                        (ctx.0.clone(), position)
+                    });
+                    let playlist_remove_for_menu = playlist_remove.clone();
+                    let track_title_for_remove = track.title.clone();
 
                     let index_cell = if is_current {
                         icons::icon(icons::SONGS, 13.0, theme::ACCENT_SOFT()).into_any_element()
@@ -111,136 +200,188 @@ impl MusicApp {
                             .into_any_element()
                     };
 
-                    rows.push(
-                        div()
-                            .id(("track-row", local_index))
-                            .w_full()
-                            .h(px(TRACK_ROW_HEIGHT))
-                            .px(px(12.))
-                            .rounded_md()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .cursor_pointer()
-                            .bg(rgb(if is_current {
+                    let mut row = div()
+                        .id(("track-row", local_index))
+                        .w_full()
+                        .h(px(TRACK_ROW_HEIGHT))
+                        .px(px(12.))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .cursor_pointer()
+                        .bg(rgb(if is_current {
+                            theme::ROW_ACTIVE()
+                        } else {
+                            theme::BG()
+                        }))
+                        .hover(move |style| {
+                            style.bg(rgb(if is_current {
                                 theme::ROW_ACTIVE()
                             } else {
-                                theme::BG()
+                                theme::ROW_HOVER()
                             }))
-                            .hover(move |style| {
-                                style.bg(rgb(if is_current {
-                                    theme::ROW_ACTIVE()
-                                } else {
-                                    theme::ROW_HOVER()
-                                }))
-                            })
-                            .on_click(move |_event, _window, cx| {
-                                let indices = (*indices_for_click).clone();
-                                row_entity.update(cx, |this, cx| {
-                                    this.play_in_context(indices, global_index, cx);
+                        })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            move |event: &MouseDownEvent, _window, cx| {
+                                let position = event.position;
+                                let all_indices = (*indices_for_menu).clone();
+                                let remove = playlist_remove_for_menu.clone();
+                                menu_entity.update(cx, |this, cx| {
+                                    this.open_track_context_menu(
+                                        global_index,
+                                        all_indices,
+                                        remove,
+                                        position,
+                                        cx,
+                                    );
                                 });
-                            })
-                            .child(
-                                div()
-                                    .w(px(28.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .child(index_cell),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(9.))
-                                    .child(
-                                        div()
-                                            .size(px(26.))
-                                            .flex_none()
-                                            .rounded_lg()
-                                            .bg(rgb(theme::COVER_BG()))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icons::icon(
-                                                icons::SONGS,
-                                                13.0,
-                                                theme::ACCENT_SOFT(),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .truncate()
-                                            .text_size(px(13.5))
-                                            .text_color(rgb(if is_current {
-                                                theme::ACCENT_SOFT()
-                                            } else {
-                                                theme::TEXT()
-                                            }))
-                                            .child(track.title.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(150.))
-                                    .flex_none()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .text_color(rgb(theme::TEXT_SECONDARY()))
-                                    .child(track.artist.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(190.))
-                                    .flex_none()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .text_color(rgb(theme::TEXT_MUTED()))
-                                    .child(track.album.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(44.))
-                                    .flex_none()
-                                    .flex()
-                                    .justify_end()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(theme::TEXT_MUTED()))
-                                    .child(track.duration_text()),
-                            )
-                            .child(
-                                div()
-                                    .id(("track-heart", local_index))
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(theme::SURFACE_2())))
-                                    .on_click(move |_event, _window, cx| {
-                                        heart_entity.update(cx, |this, cx| {
-                                            this.toggle_favorite_at(global_index, cx);
-                                        });
-                                        cx.stop_propagation();
-                                    })
-                                    .child(icons::icon(
-                                        icons::HEART,
-                                        14.0,
-                                        if is_favorite {
-                                            theme::ACCENT()
+                                cx.stop_propagation();
+                            },
+                        )
+                        .on_click(move |_event, _window, cx| {
+                            let indices = (*indices_for_click).clone();
+                            row_entity.update(cx, |this, cx| {
+                                this.play_in_context(indices, global_index, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .w(px(28.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .child(index_cell),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .gap(px(9.))
+                                .child(
+                                    div()
+                                        .size(px(26.))
+                                        .flex_none()
+                                        .rounded_lg()
+                                        .bg(rgb(theme::COVER_BG()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icons::icon(
+                                            icons::SONGS,
+                                            13.0,
+                                            theme::ACCENT_SOFT(),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(px(13.5))
+                                        .text_color(rgb(if is_current {
+                                            theme::ACCENT_SOFT()
                                         } else {
-                                            theme::TEXT_MUTED()
-                                        },
-                                    )),
-                            ),
-                    );
+                                            theme::TEXT()
+                                        }))
+                                        .child(track.title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .flex_none()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(rgb(theme::TEXT_SECONDARY()))
+                                .child(track.artist.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(190.))
+                                .flex_none()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(rgb(theme::TEXT_MUTED()))
+                                .child(track.album.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(44.))
+                                .flex_none()
+                                .flex()
+                                .justify_end()
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme::TEXT_MUTED()))
+                                .child(track.duration_text()),
+                        )
+                        .child(
+                            div()
+                                .id(("track-heart", local_index))
+                                .w(px(26.))
+                                .h(px(26.))
+                                .flex_none()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::SURFACE_2())))
+                                .on_click(move |_event, _window, cx| {
+                                    heart_entity.update(cx, |this, cx| {
+                                        this.toggle_favorite_at(global_index, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .child(icons::icon(
+                                    icons::HEART,
+                                    14.0,
+                                    if is_favorite {
+                                        theme::ACCENT()
+                                    } else {
+                                        theme::TEXT_MUTED()
+                                    },
+                                )),
+                        );
+                    if let Some((playlist_id, position)) = playlist_remove {
+                        row = row.child(
+                            div()
+                                .id(("playlist-remove", local_index))
+                                .w(px(26.))
+                                .h(px(26.))
+                                .flex_none()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(14.))
+                                .text_color(rgb(theme::TEXT_MUTED()))
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(theme::SURFACE_2()))
+                                        .text_color(rgb(theme::DANGER()))
+                                })
+                                .child("×")
+                                .on_click(move |_event, _window, cx| {
+                                    let playlist_id = playlist_id.clone();
+                                    let title = track_title_for_remove.clone();
+                                    remove_entity.update(cx, |this, cx| {
+                                        this.request_remove_playlist_track(
+                                            playlist_id,
+                                            position,
+                                            title,
+                                            cx,
+                                        );
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                        );
+                    }
+                    rows.push(row);
                 }
                 rows
             }),
@@ -689,12 +830,54 @@ impl MusicApp {
     // ---------- 歌单 ----------
 
     pub(super) fn render_playlists(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.playlists.is_empty() {
-            return self.render_empty_state(
-                icons::PLAYLIST,
-                "还没有歌单",
-                "在设置页重新同步一次 Navidrome，即可拉取账号下的歌单。",
+        let write_busy = self.playlist_write_busy;
+        let refresh_busy = self.list_refresh_busy;
+        let toolbar = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(24.))
+            .pt(px(16.))
+            .pb(px(10.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED()))
+                    .child(format!("共 {} 个歌单 · 与 Navidrome 服务端同步", self.playlists.len())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        toolbar_button("playlist-refresh-all", if refresh_busy { "刷新中…".into() } else { "刷新".into() }, !refresh_busy)
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.manual_refresh_playlists(cx);
+                            })),
+                    )
+                    .child(
+                        toolbar_button("playlist-new", "＋ 新建歌单".into(), !write_busy)
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.open_new_playlist_prompt(window, cx);
+                            })),
+                    ),
             );
+        if self.playlists.is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .child(toolbar)
+                .child(self.render_empty_state(
+                    icons::PLAYLIST,
+                    "还没有歌单",
+                    "点右上角「新建歌单」创建第一个歌单，或在歌曲列表右键「加入歌单…」。",
+                ))
+                .into_any_element();
         }
         let list = uniform_list(
             "playlist-list",
@@ -734,7 +917,21 @@ impl MusicApp {
         )
         .flex_1()
         .min_h(px(0.));
-        self.list_shell(list.into_any_element())
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(toolbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(list),
+            )
+            .into_any_element()
     }
 
     pub(super) fn render_playlist_detail(
@@ -750,42 +947,180 @@ impl MusicApp {
         else {
             return self.render_empty_state(icons::PLAYLIST, "歌单不存在", "请返回列表重新选择。");
         };
-        let lookup: HashMap<&str, usize> = self
-            .tracks
-            .iter()
-            .enumerate()
-            .map(|(index, track)| (track.id.as_str(), index))
-            .collect();
-        let indices: Vec<usize> = playlist
-            .track_ids
-            .iter()
-            .filter_map(|track_id| lookup.get(track_id.as_str()).copied())
-            .collect();
+        let write_busy = self.playlist_write_busy;
+        let refreshing = self.detail_refresh_inflight.as_deref() == Some(playlist.id.as_str());
+        let sort_draft = self
+            .playlist_sort_draft
+            .as_ref()
+            .filter(|draft| draft.playlist_id == playlist.id)
+            .cloned();
+        let header_extra = if let Some(draft) = &sort_draft {
+            let saving = draft.saving || write_busy;
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    toolbar_button("playlist-sort-cancel", "取消".into(), !saving)
+                        .when(!saving, |el| {
+                            el.on_click(cx.listener(|this, _event, _window, cx| {
+                                this.cancel_playlist_sort_mode(cx);
+                            }))
+                        }),
+                )
+                .child(
+                    toolbar_button(
+                        "playlist-sort-save",
+                        if draft.saving {
+                            "保存中…".into()
+                        } else {
+                            format!("保存排序（{} 首）", draft.ids.len())
+                        },
+                        !saving,
+                    )
+                    .when(!saving, |el| {
+                        el.on_click(cx.listener(|this, _event, _window, cx| {
+                            this.save_playlist_sort(cx);
+                        }))
+                    }),
+                )
+                .into_any_element()
+        } else {
+            let can_sort = !write_busy && playlist.track_ids.len() >= 2;
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    toolbar_button("playlist-add-songs", "添加歌曲".into(), !write_busy)
+                        .when(!write_busy, |el| {
+                            let pid = playlist_id.to_string();
+                            el.on_click(cx.listener(move |this, _event, window, cx| {
+                                this.open_pick_songs_modal(&pid, window, cx);
+                            }))
+                        }),
+                )
+                .child(
+                    toolbar_button("playlist-sort", "排序".into(), can_sort)
+                        .when(can_sort, |el| {
+                            let pid = playlist_id.to_string();
+                            el.on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.enter_playlist_sort_mode(&pid, cx);
+                            }))
+                        }),
+                )
+                .child(
+                    toolbar_button(
+                        "playlist-refresh-one",
+                        if refreshing { "刷新中…".into() } else { "刷新".into() },
+                        !refreshing,
+                    )
+                    .when(!refreshing, |el| {
+                        let pid = playlist_id.to_string();
+                        el.on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.manual_refresh_playlist(&pid, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    toolbar_button("playlist-rename", "重命名".into(), !write_busy)
+                        .when(!write_busy, |el| {
+                            let pid = playlist_id.to_string();
+                            el.on_click(cx.listener(move |this, _event, window, cx| {
+                                this.open_rename_playlist_prompt(&pid, window, cx);
+                            }))
+                        }),
+                )
+                .child(
+                    toolbar_button("playlist-delete", "删除歌单".into(), !write_busy)
+                        .when(!write_busy, |el| {
+                            let pid = playlist_id.to_string();
+                            el.on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.open_delete_playlist_confirm(&pid, cx);
+                            }))
+                        }),
+                )
+                .into_any_element()
+        };
         let header = self.render_detail_header(
             None,
             playlist.name.clone(),
-            format!("{} 首歌曲 · 来自 Navidrome", indices.len()),
+            format!("{} 首歌曲 · 来自 Navidrome", playlist.track_ids.len()),
             icons::PLAYLIST,
-            None,
+            Some(header_extra),
             cx,
         );
-        let content = if indices.is_empty() {
-            self.render_empty_state(
-                icons::PLAYLIST,
-                "歌单里没有可播放的歌曲",
-                "请重新同步曲库或检查歌曲是否已被删除。",
-            )
-        } else {
-            div()
+        let content = if let Some(draft) = sort_draft {
+            let mut column = div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
                 .px(px(12.))
-                .child(Self::track_header())
-                .child(self.render_track_list("playlist-track-list", indices, cx))
-                .into_any_element()
+                .pt(px(6.));
+            column = column.child(
+                div()
+                    .mx(px(8.))
+                    .mb(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded_lg()
+                    .bg(rgb(theme::ACCENT_DIM()))
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme::ACCENT_SOFT()))
+                    .child("排序编辑中：拖动左侧手柄，或点 ↑ / ↓ 调整曲目顺序；保存后同步到所有设备，取消会还原。"),
+            );
+            column = column
+                .child(Self::playlist_sort_header())
+                .child(self.render_playlist_sort_list(&playlist, &draft, cx));
+            column.into_any_element()
+        } else {
+            let lookup: HashMap<&str, usize> = self
+                .tracks
+                .iter()
+                .enumerate()
+                .map(|(index, track)| (track.id.as_str(), index))
+                .collect();
+            let mut indices = Vec::new();
+            let mut positions = Vec::new();
+            for (position, track_id) in playlist.track_ids.iter().enumerate() {
+                if let Some(&index) = lookup.get(track_id.as_str()) {
+                    indices.push(index);
+                    positions.push(position);
+                }
+            }
+            if indices.is_empty() {
+                let text = if playlist.track_ids.is_empty() {
+                    "歌单里还没有歌曲，点右上角「添加歌曲」，或在歌曲列表右键「加入歌单…」。"
+                } else {
+                    "歌单里的歌曲暂未在当前曲库缓存中找到，点右上角「刷新」或到设置页同步曲库。"
+                };
+                self.render_empty_state(icons::PLAYLIST, "歌单里没有可播放的歌曲", text)
+            } else {
+                let header_inner = Self::track_header();
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(div().flex_1().child(header_inner))
+                            .child(div().w(px(38.)).flex_none().flex().justify_center().text_size(px(11.5)).text_color(rgb(theme::TEXT_MUTED())).child("操作")),
+                    )
+                    .child(self.render_track_list_with_playlist(
+                        "playlist-track-list",
+                        indices,
+                        Some((playlist.id.clone(), positions)),
+                        cx,
+                    ))
+                    .into_any_element()
+            }
         };
+        let _ = write_busy;
         div()
             .flex()
             .flex_col()
@@ -794,6 +1129,246 @@ impl MusicApp {
             .child(header)
             .child(content)
             .into_any_element()
+    }
+
+    fn playlist_sort_header() -> AnyElement {
+        div()
+            .h(px(34.))
+            .flex_none()
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER()))
+            .text_size(px(11.5))
+            .text_color(rgb(theme::TEXT_MUTED()))
+            .child(div().w(px(24.)).child("拖"))
+            .child(div().w(px(28.)).child("#"))
+            .child(div().flex_1().child("歌曲"))
+            .child(div().w(px(150.)).child("艺术家"))
+            .child(div().w(px(190.)).child("专辑"))
+            .child(div().w(px(44.)).child("时长"))
+            .child(div().w(px(64.)).flex().justify_center().child("排序"))
+            .into_any_element()
+    }
+
+    fn render_playlist_sort_list(
+        &self,
+        playlist: &Playlist,
+        draft: &PlaylistSortDraft,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let _ = playlist;
+        let ids = Arc::new(draft.ids.clone());
+        let count = ids.len();
+        let saving = draft.saving || self.playlist_write_busy;
+        let lookup: Arc<HashMap<String, usize>> = Arc::new(
+            self.tracks
+                .iter()
+                .enumerate()
+                .map(|(index, track)| (track.id.clone(), index))
+                .collect(),
+        );
+        let list = uniform_list(
+            "playlist-sort-list",
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let entity = cx.entity();
+                let mut rows = Vec::with_capacity(range.len());
+                for local_index in range {
+                    let Some(track_id) = ids.get(local_index) else {
+                        continue;
+                    };
+                    let track = lookup
+                        .get(track_id)
+                        .and_then(|&index| this.tracks.get(index))
+                        .cloned();
+                    let title = track
+                        .as_ref()
+                        .map(|track| track.title.clone())
+                        .unwrap_or_else(|| "（曲库中未找到）".to_string());
+                    let artist = track
+                        .as_ref()
+                        .map(|track| track.artist.clone())
+                        .unwrap_or_default();
+                    let album = track
+                        .as_ref()
+                        .map(|track| track.album.clone())
+                        .unwrap_or_default();
+                    let duration = track
+                        .as_ref()
+                        .map(|track| track.duration_text())
+                        .unwrap_or_default();
+
+                    let drag_title = title.clone();
+                    let drag_payload = PlaylistDrag { from: local_index };
+                    let drop_entity = entity.clone();
+                    let up_entity = entity.clone();
+                    let down_entity = entity.clone();
+                    let can_up = !saving && local_index > 0;
+                    let can_down = !saving && local_index + 1 < count;
+
+                    let mut row = div()
+                        .id(("playlist-sort-row", local_index))
+                        .w_full()
+                        .h(px(TRACK_ROW_HEIGHT))
+                        .px(px(12.))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .bg(rgb(theme::BG()))
+                        .hover(|style| style.bg(rgb(theme::ROW_HOVER())))
+                        .child(
+                            div()
+                                .id(("playlist-drag-handle", local_index))
+                                .w(px(24.))
+                                .h(px(32.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(if saving {
+                                    CursorStyle::Arrow
+                                } else {
+                                    CursorStyle::PointingHand
+                                })
+                                .text_size(px(15.))
+                                .text_color(rgb(theme::TEXT_MUTED()))
+                                .hover(|style| style.text_color(rgb(theme::ACCENT_SOFT())))
+                                .child("⋮⋮")
+                                .when(!saving, |el| {
+                                    el.on_drag(drag_payload, move |_drag: &PlaylistDrag, _offset, _window, cx| {
+                                        let title = drag_title.clone();
+                                        cx.new(|_| DragGhost { title })
+                                    })
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w(px(28.))
+                                .flex_none()
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme::TEXT_MUTED()))
+                                .child(format!("{:02}", local_index + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(13.))
+                                .text_color(rgb(theme::TEXT()))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .flex_none()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(rgb(theme::TEXT_SECONDARY()))
+                                .child(artist),
+                        )
+                        .child(
+                            div()
+                                .w(px(190.))
+                                .flex_none()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(rgb(theme::TEXT_MUTED()))
+                                .child(album),
+                        )
+                        .child(
+                            div()
+                                .w(px(44.))
+                                .flex_none()
+                                .flex()
+                                .justify_end()
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme::TEXT_MUTED()))
+                                .child(duration),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id(("playlist-sort-up", local_index))
+                                        .w(px(26.))
+                                        .h(px(26.))
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(13.))
+                                        .text_color(rgb(if can_up {
+                                            theme::TEXT_SECONDARY()
+                                        } else {
+                                            theme::BORDER()
+                                        }))
+                                        .when(can_up, |el| {
+                                            el.cursor(CursorStyle::PointingHand)
+                                                .hover(|style| style.bg(rgb(theme::SURFACE_2())))
+                                                .on_click(move |_event, _window, cx| {
+                                                    up_entity.update(cx, |this, cx| {
+                                                        this.playlist_sort_move(local_index, -1, cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                })
+                                        })
+                                        .child("↑"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("playlist-sort-down", local_index))
+                                        .w(px(26.))
+                                        .h(px(26.))
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(13.))
+                                        .text_color(rgb(if can_down {
+                                            theme::TEXT_SECONDARY()
+                                        } else {
+                                            theme::BORDER()
+                                        }))
+                                        .when(can_down, |el| {
+                                            el.cursor(CursorStyle::PointingHand)
+                                                .hover(|style| style.bg(rgb(theme::SURFACE_2())))
+                                                .on_click(move |_event, _window, cx| {
+                                                    down_entity.update(cx, |this, cx| {
+                                                        this.playlist_sort_move(local_index, 1, cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                })
+                                        })
+                                        .child("↓"),
+                                ),
+                        );
+                    if !saving {
+                        row = row.on_drop::<PlaylistDrag>(move |drag, _window, cx| {
+                            let from = drag.from;
+                            drop_entity.update(cx, |this, cx| {
+                                this.playlist_sort_drop(from, local_index, cx);
+                            });
+                        });
+                    }
+                    rows.push(row);
+                }
+                rows
+            }),
+        )
+        .flex_1()
+        .min_h(px(0.));
+        list.into_any_element()
     }
 
     // ---------- 收藏 ----------
@@ -892,6 +1467,21 @@ impl MusicApp {
                             Some(position) => format!("正在播放第 {} 首", position + 1),
                             None => "尚未开始播放".to_string(),
                         }),
+                )
+                .child(
+                    div()
+                        .id("queue-save-playlist")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_SECONDARY()))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::SURFACE_2())).text_color(rgb(theme::TEXT())))
+                        .child("另存为歌单")
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.open_save_queue_prompt(window, cx);
+                        })),
                 )
                 .child(
                     div()
@@ -1205,6 +1795,8 @@ impl MusicApp {
                 };
                 let row_entity = entity.clone();
                 let indices = all_song_indices.clone();
+                let menu_entity = entity.clone();
+                let menu_indices = all_song_indices.clone();
                 container = container.child(
                     div()
                         .id(("search-song-row", rank))
@@ -1223,6 +1815,23 @@ impl MusicApp {
                                 this.play_in_context(indices, global_index, cx);
                             });
                         })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            move |event: &MouseDownEvent, _window, cx| {
+                                let position = event.position;
+                                let all = (*menu_indices).clone();
+                                menu_entity.update(cx, |this, cx| {
+                                    this.open_track_context_menu(
+                                        global_index,
+                                        all,
+                                        None,
+                                        position,
+                                        cx,
+                                    );
+                                });
+                                cx.stop_propagation();
+                            },
+                        )
                         .child(self.cover_thumbnail(
                             track.cover_art_id.as_deref(),
                             28.0,

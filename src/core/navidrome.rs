@@ -87,6 +87,15 @@ pub struct PlaylistSummary {
     pub song_count: u32,
 }
 
+/// 单个歌单的完整信息（名称 + 按顺序排列的歌曲 ID，允许重复）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistDetail {
+    pub id: String,
+    pub name: String,
+    pub song_count: u32,
+    pub track_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SongDetail {
     pub id: String,
@@ -245,6 +254,17 @@ impl NavidromeClient {
         )
     }
 
+    /// 构造 Subsonic `download` 原始文件下载地址（带认证，不转码）。
+    pub fn download_url(&self, song_id: &str) -> String {
+        self.build_url_with_format("download", &[("id", song_id)], false)
+    }
+
+    /// 发起下载请求，返回 ureq 响应，交由下载模块流式写入文件。
+    pub fn open_download(&self, song_id: &str) -> Result<ureq::Response> {
+        let url = self.download_url(song_id);
+        self.agent.get(&url).call().map_err(map_ureq_error)
+    }
+
     /// 拉取当前账号可见的全部歌单摘要。
     pub fn get_playlists(&self) -> Result<Vec<PlaylistSummary>> {
         let response = self.request("getPlaylists", &[])?;
@@ -264,16 +284,143 @@ impl NavidromeClient {
 
     /// 拉取歌单内歌曲 ID 顺序。
     pub fn get_playlist_track_ids(&self, id: &str) -> Result<Vec<String>> {
+        Ok(self.get_playlist_detail(id)?.track_ids)
+    }
+
+    /// 拉取单个歌单完整信息（名称与按顺序排列的歌曲 ID）。
+    pub fn get_playlist_detail(&self, id: &str) -> Result<PlaylistDetail> {
         let response = self.request("getPlaylist", &[("id", id)])?;
         let playlist = response
             .playlist
             .ok_or_else(|| NavidromeError::new(NavidromeErrorKind::Parse, "响应缺少 playlist 字段"))?;
-        Ok(playlist
-            .entry
+        Ok(self.playlist_detail_from_json(playlist, Some(id)))
+    }
+
+    fn playlist_detail_from_json(
+        &self,
+        playlist: PlaylistJson,
+        fallback_id: Option<&str>,
+    ) -> PlaylistDetail {
+        let PlaylistJson {
+            id: playlist_id,
+            name: playlist_name,
+            song_count: playlist_song_count,
+            entry,
+        } = playlist;
+        let id = non_empty(playlist_id)
+            .or_else(|| fallback_id.map(str::to_string))
+            .unwrap_or_default();
+        let name = non_empty(playlist_name).unwrap_or_else(|| "未命名歌单".to_string());
+        let entry_missing = entry.is_none();
+        let track_ids: Vec<String> = entry
             .unwrap_or_default()
             .into_iter()
             .map(|song| song.id)
-            .collect())
+            .collect();
+        if entry_missing && !id.is_empty() {
+            if let Ok(fetched) = self.fetch_playlist_entries(&id) {
+                if fetched.entry.is_some() {
+                    let track_ids = fetched
+                        .entry
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|song| song.id)
+                        .collect::<Vec<_>>();
+                    let song_count = fetched
+                        .song_count
+                        .unwrap_or(track_ids.len() as u32);
+                    return PlaylistDetail {
+                        id,
+                        name,
+                        song_count,
+                        track_ids,
+                    };
+                }
+            }
+        }
+        let song_count = playlist_song_count.unwrap_or(track_ids.len() as u32);
+        PlaylistDetail {
+            id,
+            name,
+            song_count,
+            track_ids,
+        }
+    }
+
+    fn fetch_playlist_entries(&self, id: &str) -> Result<PlaylistJson> {
+        let response = self.request("getPlaylist", &[("id", id)])?;
+        response
+            .playlist
+            .ok_or_else(|| NavidromeError::new(NavidromeErrorKind::Parse, "响应缺少 playlist 字段"))
+    }
+
+    /// 新建歌单。`song_ids` 为空时创建空歌单；否则按给定顺序加入歌曲（允许重复）。
+    pub fn create_playlist(&self, name: &str, song_ids: &[String]) -> Result<PlaylistDetail> {
+        let mut params: Vec<(&str, &str)> = vec![("name", name)];
+        for id in song_ids {
+            params.push(("songId", id.as_str()));
+        }
+        let response = self.request_post_form("createPlaylist", &params)?;
+        let playlist = response.playlist.ok_or_else(|| {
+            NavidromeError::new(NavidromeErrorKind::Parse, "响应缺少 playlist 字段")
+        })?;
+        Ok(self.playlist_detail_from_json(playlist, None))
+    }
+
+    /// 用给定歌曲 ID 顺序整体替换歌单曲目（`createPlaylist` 带 `playlistId`，保留歌单原名）。
+    pub fn replace_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        song_ids: &[String],
+    ) -> Result<PlaylistDetail> {
+        let mut params: Vec<(&str, &str)> = vec![("playlistId", playlist_id)];
+        for id in song_ids {
+            params.push(("songId", id.as_str()));
+        }
+        self.request_post_form("createPlaylist", &params)?;
+        self.get_playlist_detail(playlist_id)
+    }
+
+    /// 重命名歌单（`updatePlaylist` 只传 `name`）。
+    pub fn rename_playlist(&self, playlist_id: &str, name: &str) -> Result<PlaylistDetail> {
+        self.request_post_form(
+            "updatePlaylist",
+            &[("playlistId", playlist_id), ("name", name)],
+        )?;
+        self.get_playlist_detail(playlist_id)
+    }
+
+    /// 按顺序把歌曲追加到歌单末尾（允许重复）。
+    pub fn add_songs_to_playlist(
+        &self,
+        playlist_id: &str,
+        song_ids: &[String],
+    ) -> Result<PlaylistDetail> {
+        let mut params: Vec<(&str, &str)> = vec![("playlistId", playlist_id)];
+        for id in song_ids {
+            params.push(("songIdToAdd", id.as_str()));
+        }
+        self.request_post_form("updatePlaylist", &params)?;
+        self.get_playlist_detail(playlist_id)
+    }
+
+    /// 按位置下标（从 0 开始）移除歌单中的一首歌。
+    pub fn remove_song_at(&self, playlist_id: &str, index: usize) -> Result<PlaylistDetail> {
+        let index_text = index.to_string();
+        self.request_post_form(
+            "updatePlaylist",
+            &[
+                ("playlistId", playlist_id),
+                ("songIndexToRemove", index_text.as_str()),
+            ],
+        )?;
+        self.get_playlist_detail(playlist_id)
+    }
+
+    /// 删除歌单（只删歌单本身，不删除曲库歌曲）。
+    pub fn delete_playlist(&self, playlist_id: &str) -> Result<()> {
+        self.request("deletePlaylist", &[("id", playlist_id)])?;
+        Ok(())
     }
 
     /// 拉取当前账号收藏（starred）的歌曲 ID。
@@ -460,22 +607,40 @@ impl NavidromeClient {
             .get(&url)
             .call()
             .map_err(map_ureq_error)?;
-        let envelope: Envelope = response.into_json().map_err(|error| {
-            NavidromeError::new(
-                NavidromeErrorKind::Parse,
-                format!("服务器返回的内容不是有效的 Subsonic JSON：{error}"),
-            )
-        })?;
-        let response = envelope.response;
-        if response.status.eq_ignore_ascii_case("ok") {
-            Ok(response)
-        } else {
-            let (code, message) = response
-                .error
-                .map(|error| (error.code, error.message))
-                .unwrap_or((0, "服务器未提供错误详情".to_string()));
-            Err(map_subsonic_error(code, &message))
-        }
+        parse_subsonic_response(response)
+    }
+
+    fn request_post_form(
+        &self,
+        endpoint: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<SubsonicResponse> {
+        let url = self.build_url(endpoint, &[]);
+        let response = self
+            .agent
+            .post(&url)
+            .send_form(extra)
+            .map_err(map_ureq_error)?;
+        parse_subsonic_response(response)
+    }
+}
+
+fn parse_subsonic_response(response: ureq::Response) -> Result<SubsonicResponse> {
+    let envelope: Envelope = response.into_json().map_err(|error| {
+        NavidromeError::new(
+            NavidromeErrorKind::Parse,
+            format!("服务器返回的内容不是有效的 Subsonic JSON：{error}"),
+        )
+    })?;
+    let response = envelope.response;
+    if response.status.eq_ignore_ascii_case("ok") {
+        Ok(response)
+    } else {
+        let (code, message) = response
+            .error
+            .map(|error| (error.code, error.message))
+            .unwrap_or((0, "服务器未提供错误详情".to_string()));
+        Err(map_subsonic_error(code, &message))
     }
 }
 
@@ -739,6 +904,12 @@ struct PlaylistSummaryJson {
 #[derive(Debug, Deserialize)]
 struct PlaylistJson {
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "songCount", default)]
+    song_count: Option<u32>,
+    #[serde(default)]
     entry: Option<Vec<SongJson>>,
 }
 
@@ -842,9 +1013,34 @@ mod tests {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
-                let mut buffer = [0u8; 8192];
-                let count = stream.read(&mut buffer).unwrap_or(0);
-                requests.push(String::from_utf8_lossy(&buffer[..count]).to_string());
+                let mut buffer = [0u8; 4096];
+                let mut data: Vec<u8> = Vec::new();
+                loop {
+                    let count = match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(count) => count,
+                        Err(_) => break,
+                    };
+                    data.extend_from_slice(&buffer[..count]);
+                    if let Some(header_end) =
+                        data.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        let header_text = String::from_utf8_lossy(&data[..header_end]);
+                        let content_length = header_text
+                            .lines()
+                            .find_map(|line| {
+                                let lower = line.to_ascii_lowercase();
+                                lower
+                                    .strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= header_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&data).to_string());
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -1031,6 +1227,69 @@ mod tests {
         assert!(requests[4].contains("/rest/unstar.view?"));
         assert!(requests[5].contains("/rest/scrobble.view?"));
         assert!(requests[5].contains("submission=false"));
+    }
+
+    #[test]
+    fn playlist_write_endpoints_use_post_forms_and_refetch_detail() {
+        let (base, handle) = spawn_mock_server(vec![
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"pl-new","name":"跑步","songCount":0,"entry":[]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"pl-new","name":"跑步","entry":[{"id":"s-2"},{"id":"s-1"},{"id":"s-2"}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"pl-new","name":"晨跑","entry":[{"id":"s-2"},{"id":"s-1"},{"id":"s-2"}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"pl-new","name":"晨跑","entry":[{"id":"s-2"},{"id":"s-1"},{"id":"s-2"},{"id":"s-3"}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"pl-new","name":"晨跑","entry":[{"id":"s-2"},{"id":"s-2"},{"id":"s-3"}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+        ]);
+        let client = NavidromeClient::new(&base, "demo", "pass").unwrap();
+
+        let created = client.create_playlist("跑步", &[]).unwrap();
+        assert_eq!(created.id, "pl-new");
+        assert_eq!(created.track_ids.len(), 0);
+
+        let replaced = client
+            .replace_playlist_tracks("pl-new", &["s-2".into(), "s-1".into(), "s-2".into()])
+            .unwrap();
+        assert_eq!(replaced.track_ids, vec!["s-2", "s-1", "s-2"]);
+
+        let renamed = client.rename_playlist("pl-new", "晨跑").unwrap();
+        assert_eq!(renamed.name, "晨跑");
+
+        let added = client
+            .add_songs_to_playlist("pl-new", &["s-3".into()])
+            .unwrap();
+        assert_eq!(added.track_ids.last().map(String::as_str), Some("s-3"));
+
+        let removed = client.remove_song_at("pl-new", 1).unwrap();
+        assert_eq!(removed.track_ids, vec!["s-2", "s-2", "s-3"]);
+        assert_eq!(removed.song_count, 3);
+
+        client.delete_playlist("pl-new").unwrap();
+
+        let requests = handle.join().unwrap();
+        assert!(requests[0].starts_with("POST /rest/createPlaylist.view?"));
+        assert!(requests[0].contains("name=%E8%B7%91%E6%AD%A5"));
+
+        assert!(requests[1].starts_with("POST /rest/createPlaylist.view?"));
+        assert!(requests[1].contains("playlistId=pl-new"));
+        assert!(requests[1].contains("songId=s-2&songId=s-1&songId=s-2"));
+        assert!(requests[2].starts_with("GET /rest/getPlaylist.view?"));
+        assert!(requests[2].contains("id=pl-new"));
+
+        assert!(requests[3].starts_with("POST /rest/updatePlaylist.view?"));
+        assert!(requests[3].contains("name=%E6%99%A8%E8%B7%91"));
+
+        assert!(requests[5].contains("songIdToAdd=s-3"));
+        assert!(requests[7].contains("songIndexToRemove=1"));
+        assert!(requests[9].contains("/rest/deletePlaylist.view?"));
+        assert!(requests[9].contains("id=pl-new"));
+
+        let download_url = client.download_url("s 1");
+        assert!(download_url.contains("/rest/download.view?"));
+        assert!(download_url.contains("id=s%201"));
+        assert!(!download_url.contains("f=json"));
     }
 
     #[test]

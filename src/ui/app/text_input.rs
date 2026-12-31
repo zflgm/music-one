@@ -28,6 +28,10 @@ const CARET_HEIGHT: f32 = 18.0;
 /// 搜索框可见文本宽度估计（减去图标与快捷键提示）。
 const SEARCH_TEXT_WIDTH: f32 = 190.0;
 const SEARCH_FONT_SIZE: f32 = 12.5;
+/// 弹层输入框宽度估计（用于横向滚动与 IME 候选窗定位）。
+const MODAL_INPUT_PADDING: f32 = 12.0;
+const MODAL_TEXT_WIDTH: f32 = 340.0;
+const MODAL_FONT_SIZE: f32 = 13.0;
 
 /// 单行输入框的近似字宽（不依赖字体测量，仅用于光标定位、横向滚动与 IME 候选窗）。
 fn char_display_width(field: SettingsField, ch: char) -> f32 {
@@ -68,6 +72,17 @@ pub(super) fn scroll_offset(field: SettingsField, display: &str, cursor: usize) 
     let cursor = cursor.min(char_count(display));
     let cursor_x = display_prefix_width(field, display, cursor);
     let visible_limit = INPUT_TEXT_WIDTH - 2.0;
+    if cursor_x > visible_limit {
+        cursor_x - visible_limit
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn modal_scroll_offset(display: &str, cursor: usize) -> f32 {
+    let cursor = cursor.min(char_count(display));
+    let cursor_x = text_prefix_width(display, cursor);
+    let visible_limit = MODAL_TEXT_WIDTH - 2.0;
     if cursor_x > visible_limit {
         cursor_x - visible_limit
     } else {
@@ -230,6 +245,112 @@ pub(super) fn render_search_field_content(
     row.into_any_element()
 }
 
+/// 绘制弹层输入框内容（歌单名、目录路径、弹层搜索）。
+pub(super) fn render_modal_field_content(
+    input: &SearchBox,
+    placeholder: &str,
+    focused: bool,
+    cursor_visible: bool,
+) -> AnyElement {
+    let display = input.query.as_str();
+    let edit = &input.edit;
+    let scroll_x = modal_scroll_offset(display, edit.cursor);
+
+    let mut row = div()
+        .flex()
+        .items_center()
+        .h_full()
+        .whitespace_nowrap()
+        .relative()
+        .left(px(-scroll_x));
+
+    if display.is_empty() {
+        if focused {
+            row = row.child(caret_element(cursor_visible));
+        }
+        return row
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(MODAL_FONT_SIZE))
+                    .text_color(rgb(theme::TEXT_MUTED()))
+                    .child(placeholder.to_string()),
+            )
+            .into_any_element();
+    }
+
+    let chars: Vec<char> = display.chars().collect();
+    let len = chars.len();
+    let cursor = edit.cursor.min(len);
+    let selection = if focused {
+        edit.selection()
+            .map(|range| range.start.min(len)..range.end.min(len))
+    } else {
+        None
+    };
+    let marked = if focused {
+        edit.marked
+            .clone()
+            .map(|range| range.start.min(len)..range.end.min(len))
+            .filter(|range| !range.is_empty())
+    } else {
+        None
+    };
+
+    let mut boundaries = vec![0usize, len, cursor];
+    if let Some(selection) = &selection {
+        boundaries.push(selection.start);
+        boundaries.push(selection.end);
+    }
+    if let Some(marked) = &marked {
+        boundaries.push(marked.start);
+        boundaries.push(marked.end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries.retain(|position| *position <= len);
+
+    for (index, &position) in boundaries.iter().enumerate() {
+        if focused && position == cursor {
+            row = row.child(caret_element(cursor_visible));
+        }
+        let Some(&next) = boundaries.get(index + 1) else {
+            break;
+        };
+        if next <= position {
+            continue;
+        }
+        let segment: String = chars[position..next].iter().collect();
+        let is_selected = selection
+            .as_ref()
+            .is_some_and(|range| position >= range.start && next <= range.end);
+        let is_marked = marked
+            .as_ref()
+            .is_some_and(|range| position >= range.start && position < range.end);
+        let mut segment_el = div()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_size(px(MODAL_FONT_SIZE))
+            .text_color(rgb(if is_marked {
+                theme::ACCENT_SOFT()
+            } else {
+                theme::TEXT()
+            }))
+            .child(segment);
+        if is_selected {
+            segment_el = segment_el.bg(rgba(0xFA233B55));
+        }
+        if is_marked {
+            segment_el = segment_el
+                .border_b_1()
+                .border_color(rgb(theme::ACCENT()));
+        }
+        row = row.child(segment_el);
+    }
+    row.into_any_element()
+}
+
 /// 绘制输入框内部的文本、选区、输入法预编辑文本与光标。
 /// `cursor_visible` 由主界面闪烁计时器控制；隐藏时仍保留占位宽度，避免文字左右抖动。
 pub(super) fn render_field_content(
@@ -360,6 +481,18 @@ fn notify_search_changed(app: &mut MusicApp, window: &mut Window, cx: &mut Conte
     cx.notify();
 }
 
+fn notify_modal_input_changed(
+    app: &mut MusicApp,
+    window: &mut Window,
+    cx: &mut Context<MusicApp>,
+) {
+    app.reset_cursor_blink();
+    let focus = app.modal_input_focus.clone();
+    window.notify_text_input_changed(&focus);
+    window.notify_text_selection_changed(&focus);
+    cx.notify();
+}
+
 impl EntityInputHandler for MusicApp {
     fn text_for_range(
         &mut self,
@@ -368,6 +501,12 @@ impl EntityInputHandler for MusicApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.modal_input_focused {
+            let input = self.active_modal_input()?;
+            let (text, adjusted) = input.text_for_utf16_range(range);
+            *adjusted_range = Some(adjusted);
+            return Some(text);
+        }
         if self.search_focused {
             let (text, adjusted) = self.search_box.text_for_utf16_range(range);
             *adjusted_range = Some(adjusted);
@@ -385,6 +524,11 @@ impl EntityInputHandler for MusicApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.modal_input_focused {
+            let input = self.active_modal_input()?;
+            let (range, reversed) = input.selection_utf16();
+            return Some(UTF16Selection { range, reversed });
+        }
         if self.search_focused {
             let (range, reversed) = self.search_box.selection_utf16();
             return Some(UTF16Selection { range, reversed });
@@ -399,6 +543,9 @@ impl EntityInputHandler for MusicApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if self.modal_input_focused {
+            return self.active_modal_input()?.marked_range_utf16();
+        }
         if self.search_focused {
             return self.search_box.marked_range_utf16();
         }
@@ -408,6 +555,13 @@ impl EntityInputHandler for MusicApp {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_input_focused {
+            if let Some(input) = self.active_modal_input_mut() {
+                input.unmark();
+            }
+            notify_modal_input_changed(self, window, cx);
+            return;
+        }
         if self.search_focused {
             self.search_box.unmark();
             self.reset_cursor_blink();
@@ -432,6 +586,14 @@ impl EntityInputHandler for MusicApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_input_focused {
+            let changed = self
+                .active_modal_input_mut()
+                .is_some_and(|input| input.replace_utf16_range(replacement_range, text));
+            let _ = changed;
+            notify_modal_input_changed(self, window, cx);
+            return;
+        }
         if self.search_focused {
             self.search_box.replace_utf16_range(replacement_range, text);
             notify_search_changed(self, window, cx);
@@ -453,6 +615,13 @@ impl EntityInputHandler for MusicApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_input_focused {
+            if let Some(input) = self.active_modal_input_mut() {
+                input.replace_and_mark_utf16(range, new_text, new_selected_range);
+            }
+            notify_modal_input_changed(self, window, cx);
+            return;
+        }
         if self.search_focused {
             self.search_box
                 .replace_and_mark_utf16(range, new_text, new_selected_range);
@@ -474,6 +643,20 @@ impl EntityInputHandler for MusicApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.modal_input_focused {
+            let input = self.active_modal_input()?;
+            let char_index = utf16_to_char(&input.query, range.start).min(input.char_len());
+            let prefix = text_prefix_width(&input.query, char_index);
+            let scroll = modal_scroll_offset(&input.query, input.edit.cursor);
+            let origin = point(
+                element_bounds.origin.x + px(MODAL_INPUT_PADDING + prefix - scroll),
+                element_bounds.origin.y + (element_bounds.size.height - px(CARET_HEIGHT)) / 2.0,
+            );
+            return Some(Bounds {
+                origin,
+                size: size(px(1.5), px(CARET_HEIGHT)),
+            });
+        }
         if self.search_focused {
             let char_index = utf16_to_char(&self.search_box.query, range.start)
                 .min(self.search_box.char_len());
@@ -510,6 +693,15 @@ impl EntityInputHandler for MusicApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.modal_input_focused {
+            let bounds = self.modal_input_bounds.borrow().clone()?;
+            let input = self.active_modal_input()?;
+            let display = &input.query;
+            let scroll = modal_scroll_offset(display, input.edit.cursor);
+            let local_x = (point.x - bounds.origin.x).as_f32() - MODAL_INPUT_PADDING + scroll;
+            let char_index = char_index_at_x_plain(display, local_x).min(input.char_len());
+            return Some(char_to_utf16(display, char_index));
+        }
         if self.search_focused {
             let bounds = self.search_bounds.borrow().clone()?;
             let display = &self.search_box.query;
@@ -530,9 +722,8 @@ impl EntityInputHandler for MusicApp {
     }
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        // 搜索框需要平台输入法组合（支持中文搜索）；设置页三个字段只填 ASCII，关闭 IME 组合，
-        // 避免中文输入法拦截方向键、Delete、Ctrl+A/C/V 等编辑快捷键。
-        self.search_focused
+        // 搜索框与弹层输入需要平台输入法组合（支持中文）；设置页三个字段只填 ASCII，关闭 IME 组合。
+        self.search_focused || self.modal_input_focused
     }
 }
 
@@ -544,6 +735,29 @@ pub(super) fn register_input_canvas(
 ) -> AnyElement {
     let focus_handle = app.field_focus[field.index()].clone();
     let bounds_slot = app.field_bounds[field.index()].clone();
+    let entity = cx.entity();
+    canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+        *bounds_slot.borrow_mut() = Some(bounds);
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, entity.clone()),
+            cx,
+        );
+    })
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
+}
+
+/// 弹层输入框的输入画布：记录边界并向 GPUI 注册弹层焦点框的输入处理器。
+pub(super) fn register_modal_input_canvas(
+    app: &MusicApp,
+    cx: &mut Context<MusicApp>,
+) -> AnyElement {
+    let focus_handle = app.modal_input_focus.clone();
+    let bounds_slot = app.modal_input_bounds.clone();
     let entity = cx.entity();
     canvas(|_, _, _| {}, move |bounds, _, window, cx| {
         *bounds_slot.borrow_mut() = Some(bounds);

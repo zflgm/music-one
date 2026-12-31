@@ -348,20 +348,25 @@ impl PlayQueue {
     /// 插到当前曲目之后作为“下一首播放”。返回插入位置。
     ///
     /// 当前没有曲目（位置为空）时插到最前面；队列为空时新建只含该曲的队列。
-    #[allow(dead_code)]
+    /// 未开启随机时 `base` 与 `order` 同步插入，保证关闭随机后仍保留“下一首”位置。
     pub fn insert_next(&mut self, track_index: usize) -> usize {
         match self.position {
             Some(position) => {
                 let insert_at = position + 1;
                 self.order.insert(insert_at, track_index);
-                self.base.push(track_index);
+                if self.shuffle {
+                    self.base.push(track_index);
+                } else {
+                    self.base.insert(insert_at, track_index);
+                }
                 insert_at
             }
             None => {
                 self.order.insert(0, track_index);
-                self.base.insert(0, track_index);
-                if let Some(position) = self.position {
-                    self.position = Some(position + 1);
+                if self.shuffle {
+                    self.base.push(track_index);
+                } else {
+                    self.base.insert(0, track_index);
                 }
                 0
             }
@@ -571,8 +576,10 @@ mod tests {
         queue.start(0);
         assert_eq!(queue.insert_next(9), 1);
         assert_eq!(queue.items(), &[0, 9, 1, 2]);
+        assert_eq!(queue.base_items(), &[0, 9, 1, 2], "未开启随机时原顺序同步插入");
         assert_eq!(queue.append(8), 4);
         assert_eq!(queue.items(), &[0, 9, 1, 2, 8]);
+        assert_eq!(queue.base_items(), &[0, 9, 1, 2, 8]);
 
         assert!(queue.move_down(0));
         assert_eq!(queue.items(), &[9, 0, 1, 2, 8]);
@@ -592,6 +599,24 @@ mod tests {
         queue.clear();
         assert!(queue.is_empty());
         assert_eq!(queue.position(), None);
+    }
+
+    #[test]
+    fn insert_next_under_shuffle_keeps_base_and_restore_order() {
+        let mut queue = PlayQueue::new(vec![0, 1, 2, 3]);
+        queue.start(2); // current = 2
+        queue.set_shuffle(true);
+        let current_pos = queue.position().unwrap();
+        let insert_at = queue.insert_next(9);
+        assert_eq!(insert_at, current_pos + 1);
+        assert_eq!(queue.current(), Some(2));
+        assert_eq!(queue.items()[insert_at], 9);
+        assert_eq!(queue.base_items(), &[0, 1, 2, 3, 9], "新增曲目进入原顺序末尾");
+        assert_eq!(queue.len(), 5);
+
+        queue.set_shuffle(false);
+        assert_eq!(queue.items(), &[0, 1, 2, 3, 9]);
+        assert_eq!(queue.current(), Some(2));
     }
 
     #[test]

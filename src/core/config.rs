@@ -30,6 +30,10 @@ pub struct AppConfig {
     pub local_library: LocalLibraryConfig,
     /// 是否在「全部歌曲」页显示「随机播放全部」按钮（默认关闭）。
     pub show_random_all: bool,
+    /// 是否在「查看信息」弹层显示歌曲 ID / 专辑 ID / 艺术家 ID 等技术 ID（默认关闭）。
+    pub show_track_tech_ids: bool,
+    /// 单曲下载目录；None 表示使用默认目录 `%USERPROFILE%\Music\Music One`。
+    pub download_dir: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -42,6 +46,8 @@ impl Default for AppConfig {
             navidrome: NavidromeConfig::default(),
             local_library: LocalLibraryConfig::default(),
             show_random_all: false,
+            show_track_tech_ids: false,
+            download_dir: None,
         }
     }
 }
@@ -55,6 +61,13 @@ impl AppConfig {
         self.volume = self.volume.clamp(0.0, 100.0);
         self.window.width = self.window.width.clamp(960.0, 3840.0);
         self.window.height = self.window.height.clamp(640.0, 2160.0);
+        if self
+            .download_dir
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            self.download_dir = None;
+        }
         self
     }
 }
@@ -137,6 +150,23 @@ pub fn lyrics_dir() -> PathBuf {
     app_dir().join("lyrics")
 }
 
+/// 单曲下载默认目录：`%USERPROFILE%\Music\Music One`（非 Windows 环境下退回 HOME）。
+pub fn default_download_dir() -> PathBuf {
+    let home = env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_dir());
+    home.join("Music").join("Music One")
+}
+
+/// 解析最终下载目录：配置里指定了有效绝对路径就用它，否则使用默认目录。
+pub fn resolve_download_dir(config: &AppConfig) -> PathBuf {
+    match config.download_dir.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => default_download_dir(),
+    }
+}
+
 /// 读取配置；不存在时写入默认配置，损坏时备份后重建默认配置。
 pub fn load_or_init() -> AppConfig {
     let path = config_path();
@@ -205,6 +235,17 @@ mod tests {
         assert_eq!(config.volume, 65.0);
         assert_eq!(config.window.width, 1280.0);
         assert!(!config.show_random_all);
+        assert!(!config.show_track_tech_ids);
+        assert_eq!(config.download_dir, None);
+    }
+
+    #[test]
+    fn old_config_without_new_fields_uses_safe_defaults() {
+        let old = r#"{"theme":"dark","volume":70.0,"show_random_all":true}"#;
+        let config: AppConfig = serde_json::from_str(old).unwrap();
+        assert!(config.show_random_all);
+        assert!(!config.show_track_tech_ids);
+        assert_eq!(config.download_dir, None);
     }
 
     #[test]

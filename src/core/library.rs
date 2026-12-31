@@ -500,6 +500,95 @@ impl LibraryCache {
         Ok(())
     }
 
+    /// 单个歌单的完整增量缓存：在事务中替换该歌单的名称、歌曲数与曲目顺序。
+    /// 允许重复曲目（按 position 保存）。失败回滚，不影响其他歌单。
+    pub fn save_playlist(&self, playlist: &Playlist) -> Result<()> {
+        let source = SourceKind::Navidrome.as_str();
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("开启歌单缓存写入事务失败")?;
+        tx.execute(
+            "DELETE FROM playlists WHERE source = ?1 AND id = ?2",
+            params![source, playlist.id],
+        )
+        .context("清理旧歌单缓存失败")?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE source = ?1 AND playlist_id = ?2",
+            params![source, playlist.id],
+        )
+        .context("清理旧歌单歌曲缓存失败")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO playlists (source, id, name, song_count)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                source,
+                playlist.id,
+                playlist.name,
+                playlist.song_count as i64
+            ],
+        )
+        .with_context(|| format!("写入歌单缓存失败：{}", playlist.name))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO playlist_tracks
+                     (source, playlist_id, position, track_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .context("准备写入歌单歌曲缓存失败")?;
+            for (position, track_id) in playlist.track_ids.iter().enumerate() {
+                stmt.execute(params![source, playlist.id, position as i64, track_id])
+                    .with_context(|| format!("写入歌单《{}》歌曲缓存失败", playlist.name))?;
+            }
+        }
+        tx.commit().context("提交歌单缓存事务失败")?;
+        Ok(())
+    }
+
+    /// 只更新歌单摘要（名称 / 歌曲数），保留已有的曲目顺序缓存。
+    /// 用于歌单列表自动刷新：详情在打开时再拉取完整曲目。
+    pub fn save_playlist_summary(&self, playlist: &Playlist) -> Result<()> {
+        let source = SourceKind::Navidrome.as_str();
+        self.conn
+            .execute(
+                "INSERT INTO playlists (source, id, name, song_count)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(source, id) DO UPDATE SET
+                    name = excluded.name,
+                    song_count = excluded.song_count",
+                params![
+                    source,
+                    playlist.id,
+                    playlist.name,
+                    playlist.song_count as i64
+                ],
+            )
+            .with_context(|| format!("更新歌单摘要缓存失败：{}", playlist.name))?;
+        Ok(())
+    }
+
+    /// 从本地缓存删除一个歌单（连同其曲目顺序缓存）。
+    pub fn delete_playlist(&self, playlist_id: &str) -> Result<()> {
+        let source = SourceKind::Navidrome.as_str();
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("开启歌单删除事务失败")?;
+        tx.execute(
+            "DELETE FROM playlists WHERE source = ?1 AND id = ?2",
+            params![source, playlist_id],
+        )
+        .context("删除歌单缓存失败")?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE source = ?1 AND playlist_id = ?2",
+            params![source, playlist_id],
+        )
+        .context("删除歌单歌曲缓存失败")?;
+        tx.commit().context("提交歌单删除事务失败")?;
+        Ok(())
+    }
+
     pub fn stats(&self) -> Result<LibraryStats> {
         let source = SourceKind::Navidrome.as_str();
         let track_count = self.count("SELECT COUNT(*) FROM tracks WHERE source = ?1", source)?;
@@ -762,6 +851,56 @@ mod tests {
         cache.set_favorite("s-1", true).unwrap();
         cache.set_favorite("s-2", false).unwrap();
         assert_eq!(cache.load_favorite_track_ids().unwrap(), vec!["s-1"]);
+
+        drop(cache);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn single_playlist_incremental_cache_handles_duplicates_and_delete() {
+        let path = temp_db_path("playlist-mutations");
+        let mut cache = LibraryCache::open(&path).unwrap();
+        cache.replace_navidrome_snapshot(&sample_snapshot()).unwrap();
+
+        // 重排并加入重复曲目，按位置保存。
+        let updated = Playlist {
+            id: "pl-1".into(),
+            name: "深夜单曲（改）".into(),
+            song_count: 4,
+            source: SourceKind::Navidrome,
+            track_ids: vec!["s-2".into(), "s-1".into(), "s-2".into(), "s-3".into()],
+        };
+        cache.save_playlist(&updated).unwrap();
+        let loaded = cache.load_playlists().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "深夜单曲（改）");
+        assert_eq!(loaded[0].song_count, 4);
+        assert_eq!(
+            loaded[0].track_ids,
+            vec!["s-2", "s-1", "s-2", "s-3"]
+        );
+
+        // 移除第 2 个（下标 1）后，重复的 s-2 仍保留两份。
+        let mut removed = updated.clone();
+        removed.track_ids.remove(1);
+        removed.song_count = 3;
+        cache.save_playlist(&removed).unwrap();
+        let loaded = cache.load_playlists().unwrap();
+        assert_eq!(loaded[0].track_ids, vec!["s-2", "s-2", "s-3"]);
+
+        // 摘要更新不改曲目；删除同时清掉曲目。
+        let mut renamed = removed.clone();
+        renamed.name = "新名字".into();
+        cache.save_playlist_summary(&renamed).unwrap();
+        let loaded = cache.load_playlists().unwrap();
+        assert_eq!(loaded[0].name, "新名字");
+        assert_eq!(loaded[0].track_ids, vec!["s-2", "s-2", "s-3"]);
+
+        cache.delete_playlist("pl-1").unwrap();
+        assert!(cache.load_playlists().unwrap().is_empty());
+        assert!(cache.load_favorite_track_ids().unwrap().contains(&"s-2".to_string()));
 
         drop(cache);
         let _ = fs::remove_file(&path);

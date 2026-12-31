@@ -424,6 +424,7 @@ impl MusicApp {
                     let track = &this.tracks[index];
                     let is_current = current == Some(index);
                     let row_entity = entity.clone();
+                    let menu_entity = entity.clone();
 
                     let index_cell = if is_current {
                         icons::icon(icons::SONGS, 14.0, theme::ACCENT_SOFT()).into_any_element()
@@ -458,6 +459,17 @@ impl MusicApp {
                                     theme::ROW_HOVER()
                                 }))
                             })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                move |event: &MouseDownEvent, _window, cx| {
+                                    let position = event.position;
+                                    menu_entity.update(cx, |this, cx| {
+                                        let all_indices: Vec<usize> = (0..this.tracks.len()).collect();
+                                        this.open_track_context_menu(index, all_indices, None, position, cx);
+                                    });
+                                    cx.stop_propagation();
+                                },
+                            )
                             .on_click(move |_event, _window, cx| {
                                 row_entity.update(cx, |this, cx| {
                                     let all_indices: Vec<usize> = (0..this.tracks.len()).collect();

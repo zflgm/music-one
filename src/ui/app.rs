@@ -25,6 +25,7 @@ use crate::{
         config::{self, AppConfig, ThemePreference},
         credential::CredentialStore,
         demo,
+        download::DownloadError,
         library::{self, LibraryCache, LibraryStats},
         log,
         lyrics::Lyrics,
@@ -45,6 +46,7 @@ mod cover_ui;
 mod list_views;
 mod lyrics_panel;
 mod mini_player;
+mod overlays;
 mod player_bar;
 mod search_box;
 mod settings;
@@ -53,6 +55,9 @@ mod sidebar;
 mod text_input;
 mod views;
 
+use overlays::{
+    ContextMenuState, GlobalNotice, ModalState, PlaylistOp, PlaylistOpResult, PlaylistSortDraft,
+};
 use search_box::SearchBox;
 use settings_form::SettingsForm;
 
@@ -150,11 +155,23 @@ pub(super) enum WorkerEvent {
     TestFinished(Result<ServerInfo, String>),
     SyncProgress(SyncProgress),
     SyncFinished(Result<SyncSummary, String>),
-    /// 收藏 star/unstar 后台请求结果：track_id、期望状态、结果。
+    /// 收藏 star/unstar 后台请求结果：track_id、歌名、期望状态、结果。
     FavoriteFinished {
         track_id: String,
+        title: String,
         desired: bool,
         result: Result<(), String>,
+    },
+    /// 单曲下载完成（或失败 / 同名已存在）。
+    DownloadFinished {
+        track_id: String,
+        title: String,
+        result: Result<PathBuf, DownloadError>,
+    },
+    /// Navidrome 歌单读写 / 刷新任务结果。
+    PlaylistOpFinished {
+        op: PlaylistOp,
+        result: Result<PlaylistOpResult, String>,
     },
     /// 封面下载完成：cover_id 与缓存后的本地文件路径（失败为中文原因）。
     CoverReady {
@@ -179,6 +196,7 @@ pub(super) struct CoverState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoticeKind {
+    Info,
     Success,
     Error,
 }
@@ -276,6 +294,25 @@ pub struct MusicApp {
     queue_clear_confirm: bool,
     /// 上次把播放进度写入队列文件的时间（播放中定期保存）。
     last_queue_save: Instant,
+    /// 全局轻提示（灵动岛雏形）：顶部居中胶囊，自动过期。
+    toast: Option<GlobalNotice>,
+    /// 歌曲列表右键菜单状态。
+    context_menu: Option<ContextMenuState>,
+    /// 当前居中弹层（输入 / 确认 / 查看信息 / 加入歌单 / 挑歌）。
+    modal: Option<ModalState>,
+    /// 弹层输入框（歌单名 / 弹层搜索）焦点与边界。
+    modal_input_focus: FocusHandle,
+    modal_input_focused: bool,
+    modal_input_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// 正在下载中的歌曲 ID（防止同一首重复开任务）。
+    downloading_tracks: HashSet<String>,
+    /// 歌单写操作 / 刷新任务状态。
+    playlist_write_busy: bool,
+    list_refresh_busy: bool,
+    detail_refresh_inflight: Option<String>,
+    /// 歌单详情「排序」编辑态草稿。
+    playlist_sort_draft: Option<PlaylistSortDraft>,
+    _activation_sub: Option<Subscription>,
 }
 
 impl MusicApp {
@@ -369,6 +406,7 @@ impl MusicApp {
             }
         };
         let search_focus = cx.focus_handle();
+        let modal_input_focus = cx.focus_handle();
         let weak_self = cx.weak_entity();
         let search_shortcut = cx.intercept_keystrokes(move |event, window, cx| {
             let keystroke = event.keystroke.clone();
@@ -440,6 +478,18 @@ impl MusicApp {
             pending_restore_position,
             queue_clear_confirm: false,
             last_queue_save: Instant::now(),
+            toast: None,
+            context_menu: None,
+            modal: None,
+            modal_input_focus,
+            modal_input_focused: false,
+            modal_input_bounds: Rc::new(RefCell::new(None)),
+            downloading_tracks: HashSet::new(),
+            playlist_write_busy: false,
+            list_refresh_busy: false,
+            detail_refresh_inflight: None,
+            playlist_sort_draft: None,
+            _activation_sub: None,
         };
         app.start_ticker(cx);
         // 配置已完整且密码已保存、但没有本地缓存时，后台自动同步一次。
@@ -469,6 +519,12 @@ impl MusicApp {
             app.handle_window_bounds(window);
         });
         self._bounds_sub = Some(bounds_sub);
+
+        self._activation_sub = Some(cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() && app.active_view == NavView::Playlists {
+                app.refresh_playlists_for_current_page(cx);
+            }
+        }));
 
         let weak_close = cx.weak_entity();
         window.on_window_should_close(cx, move |_window, cx| {
@@ -559,6 +615,22 @@ impl MusicApp {
         let alt = modifiers.alt;
         let shift = modifiers.shift;
 
+        if key == "escape" {
+            if self.modal.is_some() {
+                self.close_modal(window, cx);
+                return true;
+            }
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                cx.notify();
+                return true;
+            }
+        }
+        // 弹层打开时，底层搜索框与全局快捷键不生效，避免操作弹层时误触播放。
+        if self.modal.is_some() {
+            return false;
+        }
+
         // Ctrl+K 在任意状态下都能跳到搜索框。
         if control && !alt && !shift && key == "k" {
             self.focus_search(window, cx);
@@ -576,8 +648,8 @@ impl MusicApp {
             }
         }
 
-        // 正在输入搜索框/设置表单时不拦截普通字符和空格。
-        if self.search_focused || self.settings_form.focused.is_some() {
+        // 正在输入搜索框/设置表单/弹层输入框时不拦截普通字符和空格。
+        if self.search_focused || self.settings_form.focused.is_some() || self.modal_input_focused {
             return false;
         }
 
@@ -733,6 +805,12 @@ impl MusicApp {
                         app.handle_tray_command(command, cx);
                     }
                     app.update_lyrics_highlight();
+                    if let Some(toast) = &app.toast {
+                        if Instant::now() >= toast.expires_at {
+                            app.toast = None;
+                            had_events = true;
+                        }
+                    }
                     if app.engine.state().playing
                         && app.queue.current().is_some()
                         && app.last_queue_save.elapsed() >= Duration::from_secs(10)
@@ -743,7 +821,9 @@ impl MusicApp {
                     if was_playing || ended || app.engine.state().playing || had_events {
                         cx.notify();
                     }
-                    if (app.settings_form.focused.is_some() || app.search_focused)
+                    if (app.settings_form.focused.is_some()
+                        || app.search_focused
+                        || app.modal_input_focused)
                         && app.cursor_blink_at.elapsed() >= Duration::from_millis(530)
                     {
                         app.cursor_blink_visible = !app.cursor_blink_visible;
@@ -864,10 +944,15 @@ impl MusicApp {
         let changed = self.active_view != view || self.detail.is_some() || had_search;
         self.active_view = view;
         self.detail = None;
+        self.context_menu = None;
+        self.playlist_sort_draft = None;
         self.clear_search();
         if changed {
             log::info(format!("切换页面：{}", view.title()));
             cx.notify();
+        }
+        if view == NavView::Playlists {
+            self.refresh_playlists_for_current_page(cx);
         }
     }
 
@@ -942,15 +1027,27 @@ impl MusicApp {
         cx: &mut Context<Self>,
     ) {
         self.active_view = view;
-        self.detail = Some(detail);
+        self.detail = Some(detail.clone());
+        self.context_menu = None;
+        self.playlist_sort_draft = None;
         self.clear_search();
         log::info(format!("打开{}详情", view.title()));
         cx.notify();
+        if let DetailView::Playlist(playlist_id) = detail {
+            self.auto_refresh_playlist(&playlist_id, cx);
+        } else if view == NavView::Playlists {
+            self.auto_refresh_playlists(cx);
+        }
     }
 
     pub(super) fn close_detail(&mut self, cx: &mut Context<Self>) {
         if self.detail.take().is_some() {
+            self.context_menu = None;
+            self.playlist_sort_draft = None;
             cx.notify();
+            if self.active_view == NavView::Playlists {
+                self.auto_refresh_playlists(cx);
+            }
         }
     }
 
@@ -1235,41 +1332,45 @@ impl MusicApp {
         };
         if track.source != SourceKind::Navidrome || self.tracks_are_demo {
             log::info("预览歌曲不支持收藏");
+            self.show_toast(NoticeKind::Info, "预览歌曲不支持收藏", cx);
             return;
         }
         let Some((server_url, username, password)) = self.navidrome_credentials() else {
             log::warn("收藏失败：缺少 Navidrome 连接信息或密码");
+            self.show_toast(NoticeKind::Error, "收藏失败：缺少 Navidrome 连接信息或密码", cx);
             return;
         };
-        let desired = !self.favorites.contains(&track.id);
-        if desired {
+        let target = !self.favorites.contains(&track.id);
+        if target {
             self.favorites.insert(track.id.clone());
         } else {
             self.favorites.remove(&track.id);
         }
         if let Ok(cache) = LibraryCache::open(&config::library_db_path()) {
-            if let Err(error) = cache.set_favorite(&track.id, desired) {
+            if let Err(error) = cache.set_favorite(&track.id, target) {
                 log::warn(format!("写入本地收藏缓存失败：{error:#}"));
             }
         }
         log::info(format!(
             "{}收藏：{} - {}",
-            if desired { "添加" } else { "取消" },
+            if target { "添加" } else { "取消" },
             track.artist,
             track.title
         ));
         let tx = self.worker_tx.clone();
         let track_id = track.id.clone();
+        let title = track.title.clone();
         let spawn = std::thread::Builder::new()
             .name("navidrome-star".into())
             .spawn(move || {
                 let result = match NavidromeClient::new(&server_url, &username, &password) {
-                    Ok(client) => client.set_song_star(&track_id, desired).map_err(|e| e.to_string()),
+                    Ok(client) => client.set_song_star(&track_id, target).map_err(|e| e.to_string()),
                     Err(error) => Err(error.to_string()),
                 };
                 let _ = tx.send(WorkerEvent::FavoriteFinished {
                     track_id,
-                    desired,
+                    title,
+                    desired: target,
                     result,
                 });
             });
@@ -1465,15 +1566,29 @@ impl Render for MusicApp {
             None
         };
         let player_bar = self.render_player_bar(cx, &state);
+        let overlays = self.render_overlays(cx);
 
         div()
             .id("app-root")
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(theme::BG()))
             .text_color(rgb(theme::TEXT()))
             .font_family("Microsoft YaHei")
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.close_context_menu_on_root_click(cx);
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _event, _window, cx| {
+                    this.close_context_menu_on_root_click(cx);
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -1485,6 +1600,7 @@ impl Render for MusicApp {
                     .children(lyrics_panel),
             )
             .child(player_bar)
+            .children(overlays)
             .into_any_element()
     }
 }

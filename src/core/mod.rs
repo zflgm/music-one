@@ -3,6 +3,7 @@ pub mod config;
 pub mod covers;
 pub mod credential;
 pub mod demo;
+pub mod download;
 pub mod library;
 pub mod log;
 pub mod lyrics;

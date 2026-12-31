@@ -211,38 +211,69 @@ impl MusicApp {
                             "Navidrome 连接测试成功：{} {}（API {}）",
                             label, version, info.api_version
                         ));
-                        self.notice = Some(SettingsNotice::success(format!(
+                        let text = format!(
                             "连接成功：{} {}（API {}）",
                             label, version, info.api_version
-                        )));
+                        );
+                        self.notice = Some(SettingsNotice::success(text.clone()));
+                        self.show_toast(NoticeKind::Success, text, cx);
                     }
                     Err(message) => {
                         log::warn(format!("Navidrome 连接测试失败：{message}"));
-                        self.notice = Some(SettingsNotice::error(format!(
-                            "连接测试失败：{message}"
-                        )));
+                        let text = format!("连接测试失败：{message}");
+                        self.notice = Some(SettingsNotice::error(text.clone()));
+                        self.show_toast(NoticeKind::Error, text, cx);
                     }
                 }
                 cx.notify();
             }
             WorkerEvent::FavoriteFinished {
                 track_id,
+                title,
                 desired,
                 result,
             } => {
-                if let Err(message) = result {
-                    log::warn(format!("收藏同步失败：{message}"));
-                    // 服务器失败时回滚本地乐观状态。
-                    if desired {
-                        self.favorites.remove(&track_id);
-                    } else {
-                        self.favorites.insert(track_id.clone());
+                match result {
+                    Ok(()) => {
+                        self.show_toast(
+                            NoticeKind::Success,
+                            format!(
+                                "{}：{}",
+                                if desired { "已收藏" } else { "已取消收藏" },
+                                title
+                            ),
+                            cx,
+                        );
                     }
-                    if let Ok(cache) = crate::core::library::LibraryCache::open(&config::library_db_path()) {
-                        let _ = cache.set_favorite(&track_id, !desired);
+                    Err(message) => {
+                        log::warn(format!("收藏同步失败：{message}"));
+                        // 服务器失败时回滚本地乐观状态。
+                        if desired {
+                            self.favorites.remove(&track_id);
+                        } else {
+                            self.favorites.insert(track_id.clone());
+                        }
+                        if let Ok(cache) = crate::core::library::LibraryCache::open(&config::library_db_path()) {
+                            let _ = cache.set_favorite(&track_id, !desired);
+                        }
+                        self.show_toast(
+                            NoticeKind::Error,
+                            format!("收藏同步失败：{message}"),
+                            cx,
+                        );
+                        cx.notify();
                     }
-                    cx.notify();
                 }
+            }
+            WorkerEvent::DownloadFinished {
+                track_id,
+                title,
+                result,
+            } => {
+                self.handle_download_finished(track_id, title, result, cx);
+            }
+            WorkerEvent::PlaylistOpFinished { op, result } => {
+                self.handle_playlist_op_finished(op, result, cx);
             }
             WorkerEvent::CoverReady { cover_id, result } => {
                 self.handle_cover_ready(cover_id, result, cx);
@@ -277,23 +308,27 @@ impl MusicApp {
                             }
                         }
                         if self.reload_library_from_cache(cx) {
-                            self.notice = Some(SettingsNotice::success(format!(
+                            let text = format!(
                                 "同步完成：{} 首歌曲 · {} 张专辑 · {} 位艺术家 · {} 个歌单 · {} 首收藏",
                                 summary.track_count,
                                 summary.album_count,
                                 summary.artist_count,
                                 summary.playlist_count,
                                 summary.favorite_count
-                            )));
+                            );
+                            self.notice = Some(SettingsNotice::success(text.clone()));
+                            self.show_toast(NoticeKind::Success, text, cx);
                         } else {
-                            self.notice = Some(SettingsNotice::error(
-                                "同步完成但读取本地缓存失败，请查看日志",
-                            ));
+                            let text = "同步完成但读取本地缓存失败，请查看日志".to_string();
+                            self.notice = Some(SettingsNotice::error(text.clone()));
+                            self.show_toast(NoticeKind::Error, text, cx);
                         }
                     }
                     Err(message) => {
                         log::warn(format!("Navidrome 同步失败：{message}"));
-                        self.notice = Some(SettingsNotice::error(format!("同步失败：{message}")));
+                        let text = format!("同步失败：{message}");
+                        self.notice = Some(SettingsNotice::error(text.clone()));
+                        self.show_toast(NoticeKind::Error, text, cx);
                     }
                 }
                 cx.notify();
@@ -478,6 +513,8 @@ impl MusicApp {
         let app_card = settings_card("外观与播放")
             .child(self.render_theme_row(cx))
             .child(self.render_show_random_all_row(cx))
+            .child(self.render_setting_tech_ids_row(cx))
+            .child(self.render_setting_download_dir_row(cx))
             .child(setting_row("默认音量", format!("{:.0}%", self.config.volume)))
             .child(setting_row("界面框架", "GPUI 0.3.0"))
             .child(setting_row("音频内核", "libmpv（真实播放）"))
@@ -924,6 +961,7 @@ impl MusicApp {
 
 fn notice_color(kind: NoticeKind) -> u32 {
     match kind {
+        NoticeKind::Info => theme::ACCENT(),
         NoticeKind::Success => theme::SUCCESS(),
         NoticeKind::Error => theme::DANGER(),
     }
