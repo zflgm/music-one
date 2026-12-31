@@ -33,6 +33,25 @@ impl PlayQueue {
         self.order.len()
     }
 
+    /// 当前队列的只读顺序（曲库下标），供队列页面展示与持久化。
+    pub fn items(&self) -> &[usize] {
+        &self.order
+    }
+
+    pub fn position(&self) -> Option<usize> {
+        self.position
+    }
+
+    /// 标记当前播放位置（恢复队列后使用）；越界返回 false。
+    pub fn set_position(&mut self, position: usize) -> bool {
+        if position < self.order.len() {
+            self.position = Some(position);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn current(&self) -> Option<usize> {
         self.position.and_then(|position| self.order.get(position).copied())
     }
@@ -116,6 +135,18 @@ mod tests {
         assert_eq!(queue.peek_next(), Some(5));
         assert!(queue.start(6));
         assert_eq!(queue.peek_next(), Some(5));
+    }
+
+    #[test]
+    fn items_and_position_accessors() {
+        let mut queue = PlayQueue::new(vec![2, 0, 1]);
+        assert_eq!(queue.items(), &[2, 0, 1]);
+        assert_eq!(queue.position(), None);
+        assert!(queue.set_position(2));
+        assert_eq!(queue.position(), Some(2));
+        assert_eq!(queue.current(), Some(1));
+        assert!(!queue.set_position(3));
+        assert_eq!(queue.position(), Some(2));
     }
 
     #[test]

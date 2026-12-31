@@ -81,6 +81,13 @@ pub struct AlbumDetail {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistSummary {
+    pub id: String,
+    pub name: String,
+    pub song_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SongDetail {
     pub id: String,
     pub title: String,
@@ -236,6 +243,73 @@ impl NavidromeClient {
             &[("id", song_id), ("maxBitRate", "0")],
             false,
         )
+    }
+
+    /// 拉取当前账号可见的全部歌单摘要。
+    pub fn get_playlists(&self) -> Result<Vec<PlaylistSummary>> {
+        let response = self.request("getPlaylists", &[])?;
+        let playlists = response
+            .playlists
+            .and_then(|list| list.playlist)
+            .unwrap_or_default();
+        Ok(playlists
+            .into_iter()
+            .map(|playlist| PlaylistSummary {
+                name: non_empty(playlist.name).unwrap_or_else(|| "未命名歌单".to_string()),
+                song_count: playlist.song_count.unwrap_or(0),
+                id: playlist.id,
+            })
+            .collect())
+    }
+
+    /// 拉取歌单内歌曲 ID 顺序。
+    pub fn get_playlist_track_ids(&self, id: &str) -> Result<Vec<String>> {
+        let response = self.request("getPlaylist", &[("id", id)])?;
+        let playlist = response
+            .playlist
+            .ok_or_else(|| NavidromeError::new(NavidromeErrorKind::Parse, "响应缺少 playlist 字段"))?;
+        Ok(playlist
+            .entry
+            .unwrap_or_default()
+            .into_iter()
+            .map(|song| song.id)
+            .collect())
+    }
+
+    /// 拉取当前账号收藏（starred）的歌曲 ID。
+    pub fn get_starred_song_ids(&self) -> Result<Vec<String>> {
+        let response = self.request("getStarred2", &[])?;
+        Ok(response
+            .starred2
+            .and_then(|starred| starred.song)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|song| song.id)
+            .collect())
+    }
+
+    /// 收藏或取消收藏一首歌曲。
+    pub fn set_song_star(&self, song_id: &str, starred: bool) -> Result<()> {
+        let endpoint = if starred { "star" } else { "unstar" };
+        self.request(endpoint, &[("id", song_id)])?;
+        Ok(())
+    }
+
+    /// 播放上报：`submission=false` 为正在播放，`true` 为记录一次完整播放。
+    pub fn scrobble(&self, song_id: &str, submission: bool) -> Result<()> {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().to_string())
+            .unwrap_or_else(|_| "0".to_string());
+        self.request(
+            "scrobble",
+            &[
+                ("id", song_id),
+                ("submission", if submission { "true" } else { "false" }),
+                ("time", millis.as_str()),
+            ],
+        )?;
+        Ok(())
     }
 
     fn build_url(&self, endpoint: &str, extra: &[(&str, &str)]) -> String {
@@ -502,6 +576,39 @@ struct SubsonicResponse {
     album_list2: Option<AlbumList2Json>,
     #[serde(default)]
     album: Option<AlbumJson>,
+    #[serde(default)]
+    playlists: Option<PlaylistsJson>,
+    #[serde(default)]
+    playlist: Option<PlaylistJson>,
+    #[serde(rename = "starred2", default)]
+    starred2: Option<Starred2Json>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaylistsJson {
+    #[serde(default)]
+    playlist: Option<Vec<PlaylistSummaryJson>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaylistSummaryJson {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "songCount", default)]
+    song_count: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaylistJson {
+    #[serde(default)]
+    entry: Option<Vec<SongJson>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Starred2Json {
+    #[serde(default)]
+    song: Option<Vec<SongJson>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -748,6 +855,45 @@ mod tests {
         let error = client.get_album("missing").unwrap_err();
         assert_eq!(error.kind, NavidromeErrorKind::Parse);
         let _ = handle.join().unwrap();
+    }
+
+    #[test]
+    fn playlists_starred_and_scrobble_endpoints_parse_and_request() {
+        let (base, handle) = spawn_mock_server(vec![
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlists":{"playlist":[{"id":"pl-1","name":"深夜","songCount":2,"owner":"demo"},{"id":"pl-2","songCount":0}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"pl-1","name":"深夜","entry":[{"id":"s-1","title":"晴天"},{"id":"s-2"}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","starred2":{"song":[{"id":"s-1","title":"晴天"},{"id":"s-3"}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+        ]);
+        let client = NavidromeClient::new(&base, "demo", "pass").unwrap();
+
+        let playlists = client.get_playlists().unwrap();
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[0].name, "深夜");
+        assert_eq!(playlists[0].song_count, 2);
+        assert_eq!(playlists[1].name, "未命名歌单");
+
+        let ids = client.get_playlist_track_ids("pl-1").unwrap();
+        assert_eq!(ids, vec!["s-1", "s-2"]);
+        let starred = client.get_starred_song_ids().unwrap();
+        assert_eq!(starred, vec!["s-1", "s-3"]);
+
+        client.set_song_star("s-1", true).unwrap();
+        client.set_song_star("s-1", false).unwrap();
+        client.scrobble("s-1", false).unwrap();
+
+        let requests = handle.join().unwrap();
+        assert!(requests[0].contains("/rest/getPlaylists.view?"));
+        assert!(requests[1].contains("/rest/getPlaylist.view?"));
+        assert!(requests[1].contains("id=pl-1"));
+        assert!(requests[2].contains("/rest/getStarred2.view?"));
+        assert!(requests[3].contains("/rest/star.view?"));
+        assert!(requests[3].contains("id=s-1"));
+        assert!(requests[4].contains("/rest/unstar.view?"));
+        assert!(requests[5].contains("/rest/scrobble.view?"));
+        assert!(requests[5].contains("submission=false"));
     }
 
     #[test]

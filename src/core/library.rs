@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::core::models::{Album, Artist, SourceKind, Track};
+use crate::core::models::{Album, Artist, Playlist, SourceKind, Track};
 
 const SCHEMA_VERSION: &str = "1";
 const META_LAST_SYNC: &str = "navidrome_last_sync_at";
@@ -33,6 +33,8 @@ pub struct LibrarySnapshot {
     pub artists: Vec<Artist>,
     pub albums: Vec<Album>,
     pub tracks: Vec<Track>,
+    pub playlists: Vec<Playlist>,
+    pub favorite_track_ids: Vec<String>,
     pub server_url: String,
     pub server_version: String,
 }
@@ -109,6 +111,30 @@ impl LibraryCache {
                     PRIMARY KEY (source, id)
                 );
 
+                CREATE TABLE IF NOT EXISTS playlists (
+                    source       TEXT NOT NULL,
+                    id           TEXT NOT NULL,
+                    name         TEXT NOT NULL,
+                    song_count   INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (source, id)
+                );
+
+                CREATE TABLE IF NOT EXISTS playlist_tracks (
+                    source       TEXT NOT NULL,
+                    playlist_id  TEXT NOT NULL,
+                    position     INTEGER NOT NULL,
+                    track_id     TEXT NOT NULL,
+                    PRIMARY KEY (source, playlist_id, position)
+                );
+
+                CREATE TABLE IF NOT EXISTS favorites (
+                    source    TEXT NOT NULL,
+                    track_id  TEXT NOT NULL,
+                    PRIMARY KEY (source, track_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_playlist_tracks_playlist
+                    ON playlist_tracks (source, playlist_id, position);
                 CREATE INDEX IF NOT EXISTS idx_albums_artist
                     ON albums (source, artist_id);
                 CREATE INDEX IF NOT EXISTS idx_tracks_album
@@ -143,6 +169,15 @@ impl LibraryCache {
             .context("清理旧专辑缓存失败")?;
         tx.execute("DELETE FROM artists WHERE source = ?1", params![source])
             .context("清理旧艺术家缓存失败")?;
+        tx.execute("DELETE FROM playlists WHERE source = ?1", params![source])
+            .context("清理旧歌单缓存失败")?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE source = ?1",
+            params![source],
+        )
+        .context("清理旧歌单歌曲缓存失败")?;
+        tx.execute("DELETE FROM favorites WHERE source = ?1", params![source])
+            .context("清理旧收藏缓存失败")?;
 
         {
             let mut stmt = tx
@@ -213,6 +248,59 @@ impl LibraryCache {
             }
         }
 
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO playlists (source, id, name, song_count)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .context("准备写入歌单缓存失败")?;
+            for playlist in &snapshot.playlists {
+                stmt.execute(params![
+                    playlist.source.as_str(),
+                    playlist.id,
+                    playlist.name,
+                    playlist.song_count as i64
+                ])
+                .with_context(|| format!("写入歌单缓存失败：{}", playlist.name))?;
+            }
+        }
+
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO playlist_tracks
+                     (source, playlist_id, position, track_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .context("准备写入歌单歌曲缓存失败")?;
+            for playlist in &snapshot.playlists {
+                for (position, track_id) in playlist.track_ids.iter().enumerate() {
+                    stmt.execute(params![
+                        playlist.source.as_str(),
+                        playlist.id,
+                        position as i64,
+                        track_id
+                    ])
+                    .with_context(|| {
+                        format!("写入歌单《{}》歌曲缓存失败", playlist.name)
+                    })?;
+                }
+            }
+        }
+
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO favorites (source, track_id) VALUES (?1, ?2)",
+                )
+                .context("准备写入收藏缓存失败")?;
+            for track_id in &snapshot.favorite_track_ids {
+                stmt.execute(params![SourceKind::Navidrome.as_str(), track_id])
+                    .context("写入收藏缓存失败")?;
+            }
+        }
+
         set_meta(&tx, META_LAST_SYNC, &synced_at)?;
         set_meta(&tx, META_SERVER_URL, &snapshot.server_url)?;
         set_meta(&tx, META_SERVER_VERSION, &snapshot.server_version)?;
@@ -258,6 +346,158 @@ impl LibraryCache {
             tracks.push(row.context("解析歌曲缓存行失败")?);
         }
         Ok(tracks)
+    }
+
+    pub fn load_albums(&self) -> Result<Vec<Album>> {
+        let source = SourceKind::Navidrome.as_str();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT source, id, name, artist, artist_id, year, song_count, cover_art_id
+                 FROM albums
+                 WHERE source = ?1
+                 ORDER BY artist COLLATE NOCASE, year, name COLLATE NOCASE, id",
+            )
+            .context("准备读取专辑缓存失败")?;
+        let rows = stmt
+            .query_map(params![source], |row| {
+                let source_text: String = row.get(0)?;
+                let year: Option<i64> = row.get(5)?;
+                let song_count: i64 = row.get(6)?;
+                Ok(Album {
+                    source: SourceKind::from_db(&source_text),
+                    id: row.get(1)?,
+                    name: row.get(2)?,
+                    artist: row.get(3)?,
+                    artist_id: row.get(4)?,
+                    year: year.map(clamp_u32),
+                    song_count: clamp_u32(song_count),
+                    cover_art_id: row.get(7)?,
+                })
+            })
+            .context("查询专辑缓存失败")?;
+        let mut albums = Vec::new();
+        for row in rows {
+            albums.push(row.context("解析专辑缓存行失败")?);
+        }
+        Ok(albums)
+    }
+
+    pub fn load_artists(&self) -> Result<Vec<Artist>> {
+        let source = SourceKind::Navidrome.as_str();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT source, id, name, album_count
+                 FROM artists
+                 WHERE source = ?1
+                 ORDER BY name COLLATE NOCASE, id",
+            )
+            .context("准备读取艺术家缓存失败")?;
+        let rows = stmt
+            .query_map(params![source], |row| {
+                let source_text: String = row.get(0)?;
+                let album_count: i64 = row.get(3)?;
+                Ok(Artist {
+                    source: SourceKind::from_db(&source_text),
+                    id: row.get(1)?,
+                    name: row.get(2)?,
+                    album_count: clamp_u32(album_count),
+                })
+            })
+            .context("查询艺术家缓存失败")?;
+        let mut artists = Vec::new();
+        for row in rows {
+            artists.push(row.context("解析艺术家缓存行失败")?);
+        }
+        Ok(artists)
+    }
+
+    pub fn load_playlists(&self) -> Result<Vec<Playlist>> {
+        let source = SourceKind::Navidrome.as_str();
+        let mut playlists = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, song_count FROM playlists
+                 WHERE source = ?1
+                 ORDER BY name COLLATE NOCASE, id",
+            )
+            .context("准备读取歌单缓存失败")?;
+        let rows = stmt
+            .query_map(params![source], |row| {
+                let song_count: i64 = row.get(2)?;
+                Ok(Playlist {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    song_count: clamp_u32(song_count),
+                    source: SourceKind::Navidrome,
+                    track_ids: Vec::new(),
+                })
+            })
+            .context("查询歌单缓存失败")?;
+        for row in rows {
+            playlists.push(row.context("解析歌单缓存行失败")?);
+        }
+
+        let mut track_stmt = self
+            .conn
+            .prepare(
+                "SELECT track_id FROM playlist_tracks
+                 WHERE source = ?1 AND playlist_id = ?2
+                 ORDER BY position",
+            )
+            .context("准备读取歌单歌曲缓存失败")?;
+        for playlist in &mut playlists {
+            let track_rows = track_stmt
+                .query_map(params![source, &playlist.id], |row| row.get::<_, String>(0))
+                .context("查询歌单歌曲缓存失败")?;
+            for row in track_rows {
+                playlist
+                    .track_ids
+                    .push(row.context("解析歌单歌曲缓存行失败")?);
+            }
+        }
+        Ok(playlists)
+    }
+
+    pub fn load_favorite_track_ids(&self) -> Result<Vec<String>> {
+        let source = SourceKind::Navidrome.as_str();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT track_id FROM favorites WHERE source = ?1 ORDER BY track_id",
+            )
+            .context("准备读取收藏缓存失败")?;
+        let rows = stmt
+            .query_map(params![source], |row| row.get::<_, String>(0))
+            .context("查询收藏缓存失败")?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.context("解析收藏缓存行失败")?);
+        }
+        Ok(ids)
+    }
+
+    /// 本地收藏状态写入（在 Navidrome star/unstar 成功后调用，保持一致）。
+    pub fn set_favorite(&self, track_id: &str, favorite: bool) -> Result<()> {
+        let source = SourceKind::Navidrome.as_str();
+        if favorite {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO favorites (source, track_id) VALUES (?1, ?2)",
+                    params![source, track_id],
+                )
+                .context("写入收藏缓存失败")?;
+        } else {
+            self.conn
+                .execute(
+                    "DELETE FROM favorites WHERE source = ?1 AND track_id = ?2",
+                    params![source, track_id],
+                )
+                .context("删除收藏缓存失败")?;
+        }
+        Ok(())
     }
 
     pub fn stats(&self) -> Result<LibraryStats> {
@@ -306,6 +546,30 @@ pub fn load_cached_library(path: &Path) -> Result<(Vec<Track>, LibraryStats)> {
     let tracks = cache.load_tracks()?;
     let stats = cache.stats()?;
     Ok((tracks, stats))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LibraryExtras {
+    pub albums: Vec<Album>,
+    pub artists: Vec<Artist>,
+    pub playlists: Vec<Playlist>,
+    pub favorite_track_ids: Vec<String>,
+}
+
+/// 读取专辑、艺术家、歌单、收藏等浏览类缓存（失败时退回空集合，不影响启动）。
+pub fn load_cached_extras(path: &Path) -> LibraryExtras {
+    if !path.exists() {
+        return LibraryExtras::default();
+    }
+    let Ok(cache) = LibraryCache::open(path) else {
+        return LibraryExtras::default();
+    };
+    LibraryExtras {
+        albums: cache.load_albums().unwrap_or_default(),
+        artists: cache.load_artists().unwrap_or_default(),
+        playlists: cache.load_playlists().unwrap_or_default(),
+        favorite_track_ids: cache.load_favorite_track_ids().unwrap_or_default(),
+    }
 }
 
 fn set_meta(tx: &rusqlite::Transaction<'_>, key: &str, value: &str) -> Result<()> {
@@ -404,6 +668,14 @@ mod tests {
             ],
             server_url: "http://navidrome.example.com:4533".into(),
             server_version: "0.66.0 (759695ae)".into(),
+            playlists: vec![Playlist {
+                id: "pl-1".into(),
+                name: "深夜单曲".into(),
+                song_count: 2,
+                source: SourceKind::Navidrome,
+                track_ids: vec!["s-1".into(), "s-2".into()],
+            }],
+            favorite_track_ids: vec!["s-2".into()],
         }
     }
 
@@ -462,6 +734,34 @@ mod tests {
         assert_eq!(stats.track_count, 1);
         assert_eq!(stats.album_count, 0);
         assert_eq!(stats.artist_count, 0);
+
+        drop(cache);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn playlists_and_favorites_roundtrip_and_toggle() {
+        let path = temp_db_path("extras");
+        let mut cache = LibraryCache::open(&path).unwrap();
+        cache.replace_navidrome_snapshot(&sample_snapshot()).unwrap();
+        let albums = cache.load_albums().unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].name, "叶惠美");
+        let artists = cache.load_artists().unwrap();
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].name, "周杰伦");
+
+        let playlists = cache.load_playlists().unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].name, "深夜单曲");
+        assert_eq!(playlists[0].track_ids, vec!["s-1", "s-2"]);
+        assert_eq!(cache.load_favorite_track_ids().unwrap(), vec!["s-2"]);
+
+        cache.set_favorite("s-1", true).unwrap();
+        cache.set_favorite("s-2", false).unwrap();
+        assert_eq!(cache.load_favorite_track_ids().unwrap(), vec!["s-1"]);
 
         drop(cache);
         let _ = fs::remove_file(&path);

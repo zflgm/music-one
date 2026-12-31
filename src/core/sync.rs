@@ -19,6 +19,7 @@ pub enum SyncStage {
     Connecting,
     ListingAlbums,
     FetchingAlbums,
+    FetchingExtras,
     WritingCache,
 }
 
@@ -35,6 +36,8 @@ pub struct SyncSummary {
     pub artist_count: usize,
     pub album_count: usize,
     pub track_count: usize,
+    pub playlist_count: usize,
+    pub favorite_count: usize,
     pub synced_at: u64,
 }
 
@@ -186,7 +189,40 @@ pub fn sync_library(
         total: total_albums,
     });
 
-    // 3. 事务写入 SQLite 缓存。
+    // 3. 同步歌单与收藏（属于附加数据，接口失败不拖垮整个曲库同步）。
+    progress(SyncProgress {
+        stage: SyncStage::FetchingExtras,
+        current: 0,
+        total: 1,
+    });
+    let mut playlists = Vec::new();
+    if let Ok(summaries) = client.get_playlists() {
+        for summary in summaries {
+            let track_ids = client
+                .get_playlist_track_ids(&summary.id)
+                .unwrap_or_default();
+            let song_count = if summary.song_count > 0 {
+                summary.song_count
+            } else {
+                track_ids.len() as u32
+            };
+            playlists.push(crate::core::models::Playlist {
+                id: summary.id,
+                name: summary.name,
+                song_count,
+                source: SourceKind::Navidrome,
+                track_ids,
+            });
+        }
+    }
+    let favorite_track_ids = client.get_starred_song_ids().unwrap_or_default();
+    progress(SyncProgress {
+        stage: SyncStage::FetchingExtras,
+        current: 1,
+        total: 1,
+    });
+
+    // 4. 事务写入 SQLite 缓存。
     progress(SyncProgress {
         stage: SyncStage::WritingCache,
         current: 0,
@@ -204,10 +240,14 @@ pub fn sync_library(
     let artist_count = artists.len();
     let album_count = albums.len();
     let track_count = tracks.len();
+    let playlist_count = playlists.len();
+    let favorite_count = favorite_track_ids.len();
     let snapshot = LibrarySnapshot {
         artists,
         albums,
         tracks,
+        playlists,
+        favorite_track_ids,
         server_url: crate::core::navidrome::normalize_server_url(server_url)
             .map_err(|e| e.to_string())?,
         server_version: server_info.server_version.clone(),
@@ -217,6 +257,8 @@ pub fn sync_library(
         artist_count,
         album_count,
         track_count,
+        playlist_count,
+        favorite_count,
         synced_at: now_unix(),
     };
 
@@ -293,6 +335,9 @@ mod tests {
             r#"{"subsonic-response":{"status":"ok","version":"1.16.1","albumList2":{"album":[{"id":"al-1","name":"叶惠美","artist":"周杰伦","artistId":"ar-1","year":2003,"songCount":2,"coverArt":"c-1"},{"id":"al-2","name":"黑白灰","artist":"陈奕迅","songCount":1}]}}}"#,
             r#"{"subsonic-response":{"status":"ok","version":"1.16.1","album":{"id":"al-1","name":"叶惠美","artist":"周杰伦","artistId":"ar-1","year":2003,"songCount":2,"coverArt":"c-1","song":[{"id":"s-1","title":"晴天","artist":"周杰伦","artistId":"ar-1","album":"叶惠美","albumId":"al-1","duration":269,"track":3},{"id":"s-2","title":"以父之名","artist":"周杰伦","album":"叶惠美","duration":342,"track":1}]}}}"#,
             r#"{"subsonic-response":{"status":"ok","version":"1.16.1","album":{"id":"al-2","name":"黑白灰","artist":"陈奕迅","artistId":"ar-2","year":2003,"songCount":1,"song":[{"id":"s-3","title":"十年","artist":"陈奕迅","album":"黑白灰","duration":205,"track":1}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlists":{"playlist":[{"id":"pl-1","name":"深夜","songCount":2}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"pl-1","name":"深夜","entry":[{"id":"s-1","title":"晴天"},{"id":"s-3","title":"十年"}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","starred2":{"song":[{"id":"s-1","title":"晴天"}]}}}"#,
         ]);
         let db_path = temp_db_path("full");
         let mut stages = Vec::new();
@@ -304,10 +349,13 @@ mod tests {
         assert_eq!(summary.track_count, 3);
         assert_eq!(summary.album_count, 2);
         assert_eq!(summary.artist_count, 2);
+        assert_eq!(summary.playlist_count, 1);
+        assert_eq!(summary.favorite_count, 1);
         assert_eq!(summary.server_info.server_version, "0.66.0 (759695ae)");
         assert!(stages.contains(&SyncStage::Connecting));
         assert!(stages.contains(&SyncStage::ListingAlbums));
         assert!(stages.contains(&SyncStage::FetchingAlbums));
+        assert!(stages.contains(&SyncStage::FetchingExtras));
         assert!(stages.contains(&SyncStage::WritingCache));
 
         let (tracks, stats) = load_cached_library(&db_path).unwrap();
@@ -327,12 +375,22 @@ mod tests {
         assert_eq!(shi_nian.artist_id.as_deref(), Some("ar-2"));
 
         let requests = handle.join().unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 7);
         assert!(requests[0].starts_with("GET /rest/ping.view?"));
         assert!(requests[1].starts_with("GET /rest/getAlbumList2.view?"));
         assert!(requests[2].starts_with("GET /rest/getAlbum.view?"));
         assert!(requests[2].contains("id=al-1"));
         assert!(requests[3].contains("id=al-2"));
+        assert!(requests[4].starts_with("GET /rest/getPlaylists.view?"));
+        assert!(requests[5].starts_with("GET /rest/getPlaylist.view?"));
+        assert!(requests[5].contains("id=pl-1"));
+        assert!(requests[6].starts_with("GET /rest/getStarred2.view?"));
+
+        let cache = LibraryCache::open(&db_path).unwrap();
+        let playlists = cache.load_playlists().unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].track_ids, vec!["s-1", "s-3"]);
+        assert_eq!(cache.load_favorite_track_ids().unwrap(), vec!["s-1"]);
 
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
@@ -363,6 +421,7 @@ mod tests {
                 }],
                 server_url: "http://old".into(),
                 server_version: "old".into(),
+                ..Default::default()
             })
             .unwrap();
         drop(cache);

@@ -44,8 +44,36 @@ impl MusicApp {
             icons::PLAY
         };
 
+        let is_favorite = current_track
+            .map(|track| self.favorites.contains(&track.id))
+            .unwrap_or(false);
+        let favorite_button = div()
+            .id("player-favorite")
+            .size(px(30.))
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::SURFACE_2)))
+            .child(icons::icon(
+                icons::HEART,
+                16.0,
+                if is_favorite {
+                    theme::ACCENT
+                } else if current_track.is_some() {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.toggle_current_favorite(cx);
+            }));
+
         let left = div()
-            .w(px(280.))
+            .w(px(300.))
             .flex_none()
             .flex()
             .items_center()
@@ -73,7 +101,8 @@ impl MusicApp {
                             .text_color(rgb(subtitle_color))
                             .child(subtitle),
                     ),
-            );
+            )
+            .child(favorite_button);
 
         let prev_button = div()
             .id("player-prev")

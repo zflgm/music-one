@@ -87,13 +87,15 @@ pub struct Artist {
     pub source: SourceKind,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: String,
     pub name: String,
     pub song_count: u32,
     pub source: SourceKind,
+    /// 歌单内歌曲 ID 顺序（与曲库 tracks 的 id 对应）。
+    #[serde(default)]
+    pub track_ids: Vec<String>,
 }
 
 pub fn format_duration(total_secs: u32) -> String {

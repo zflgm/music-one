@@ -225,6 +225,25 @@ impl MusicApp {
                 }
                 cx.notify();
             }
+            WorkerEvent::FavoriteFinished {
+                track_id,
+                desired,
+                result,
+            } => {
+                if let Err(message) = result {
+                    log::warn(format!("收藏同步失败：{message}"));
+                    // 服务器失败时回滚本地乐观状态。
+                    if desired {
+                        self.favorites.remove(&track_id);
+                    } else {
+                        self.favorites.insert(track_id.clone());
+                    }
+                    if let Ok(cache) = crate::core::library::LibraryCache::open(&config::library_db_path()) {
+                        let _ = cache.set_favorite(&track_id, !desired);
+                    }
+                    cx.notify();
+                }
+            }
             WorkerEvent::SyncProgress(progress) => {
                 if self.worker_busy == Some(Operation::Syncing) {
                     self.sync_progress = Some(progress);
@@ -237,10 +256,12 @@ impl MusicApp {
                 match result {
                     Ok(summary) => {
                         log::info(format!(
-                            "Navidrome 同步完成：{} 首歌曲，{} 张专辑，{} 位艺术家，服务器版本 {}",
+                            "Navidrome 同步完成：{} 首歌曲，{} 张专辑，{} 位艺术家，{} 个歌单，{} 首收藏，服务器版本 {}",
                             summary.track_count,
                             summary.album_count,
                             summary.artist_count,
+                            summary.playlist_count,
+                            summary.favorite_count,
                             summary.server_info.server_version
                         ));
                         if self.config.active_source != SourceKind::Navidrome {
@@ -251,8 +272,12 @@ impl MusicApp {
                         }
                         if self.reload_library_from_cache(cx) {
                             self.notice = Some(SettingsNotice::success(format!(
-                                "同步完成：{} 首歌曲 · {} 张专辑 · {} 位艺术家",
-                                summary.track_count, summary.album_count, summary.artist_count
+                                "同步完成：{} 首歌曲 · {} 张专辑 · {} 位艺术家 · {} 个歌单 · {} 首收藏",
+                                summary.track_count,
+                                summary.album_count,
+                                summary.artist_count,
+                                summary.playlist_count,
+                                summary.favorite_count
                             )));
                         } else {
                             self.notice = Some(SettingsNotice::error(
@@ -275,6 +300,8 @@ impl MusicApp {
     fn focus_field(&mut self, field: SettingsField, window: &mut Window, cx: &mut Context<Self>) {
         let focus_handle = self.field_focus[field.index()].clone();
         focus_handle.focus(window, cx);
+        self.search_focused = false;
+        self.search_box.blur();
         self.settings_form.focus(field);
         self.reset_cursor_blink();
         window.notify_text_selection_changed(&focus_handle);
@@ -290,6 +317,8 @@ impl MusicApp {
     ) {
         let focus_handle = self.field_focus[field.index()].clone();
         focus_handle.focus(window, cx);
+        self.search_focused = false;
+        self.search_box.blur();
         self.settings_form.focus(field);
         self.reset_cursor_blink();
         if event.click_count >= 2 {
@@ -343,6 +372,7 @@ impl MusicApp {
             self.settings_form.blur();
             self.reset_cursor_blink();
             window.blur(cx);
+            self.search_focused = false;
             cx.notify();
             cx.stop_propagation();
             return;
@@ -724,6 +754,7 @@ impl MusicApp {
                             )
                         }
                     }
+                    SyncStage::FetchingExtras => "正在同步歌单与收藏…".to_string(),
                     SyncStage::WritingCache => "正在写入本地缓存…".to_string(),
                 }),
             },

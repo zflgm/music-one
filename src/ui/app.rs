@@ -7,14 +7,15 @@
 //! - `settings.rs` / `settings_form.rs`：Navidrome 设置、测试连接与同步
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, FocusHandle, Image, ImageFormat, IntoElement, Pixels, Render, Window, div,
-    prelude::*, px, rgb,
+    Bounds, Context, FocusHandle, Image, ImageFormat, IntoElement, Pixels, Render, Subscription,
+    Window, div, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -22,10 +23,11 @@ use crate::{
         config::{self, AppConfig},
         credential::CredentialStore,
         demo,
-        library::{self, LibraryStats},
+        library::{self, LibraryCache, LibraryStats},
         log,
-        models::Track,
-        navidrome::ServerInfo,
+        models::{Album, Artist, Playlist, SourceKind, Track},
+        navidrome::{NavidromeClient, ServerInfo},
+        queue_store::QueueSnapshot,
         sync::{SyncProgress, SyncSummary},
     },
     player::{
@@ -35,14 +37,31 @@ use crate::{
 
 use super::{icons, theme};
 
+mod list_views;
 mod player_bar;
+mod search_box;
 mod settings;
 mod settings_form;
 mod sidebar;
 mod text_input;
 mod views;
 
+use search_box::SearchBox;
 use settings_form::SettingsForm;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DetailView {
+    Album(String),
+    Artist(String),
+    Playlist(String),
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SearchMatches {
+    pub song_indices: Vec<usize>,
+    pub album_indices: Vec<usize>,
+    pub artist_indices: Vec<usize>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NavView {
@@ -112,29 +131,6 @@ impl NavView {
         }
     }
 
-    pub(super) fn empty_title(self) -> &'static str {
-        match self {
-            NavView::Songs => "曲库为空",
-            NavView::Albums => "还没有专辑数据",
-            NavView::Artists => "还没有艺术家数据",
-            NavView::Playlists => "还没有歌单",
-            NavView::Favorites => "还没有收藏歌曲",
-            NavView::Queue => "播放队列为空",
-            NavView::Settings => "",
-        }
-    }
-
-    pub(super) fn empty_desc(self) -> &'static str {
-        match self {
-            NavView::Songs => "连接 Navidrome 或添加本地文件夹后，歌曲会显示在这里。",
-            NavView::Albums => "专辑数据已随同步写入本地缓存，专辑页将在 Batch 4 展示封面与曲目列表。",
-            NavView::Artists => "艺术家数据已随同步写入本地缓存，艺术家页将在 Batch 4 展示聚合结果。",
-            NavView::Playlists => "Batch 4 接入歌单后，这里展示 Navidrome 里的播放列表。",
-            NavView::Favorites => "收藏歌曲会与 Navidrome 同步，在后续批次接入。",
-            NavView::Queue => "Batch 4 将展示当前队列并支持拖拽排序与管理。",
-            NavView::Settings => "",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +143,12 @@ pub(super) enum WorkerEvent {
     TestFinished(Result<ServerInfo, String>),
     SyncProgress(SyncProgress),
     SyncFinished(Result<SyncSummary, String>),
+    /// 收藏 star/unstar 后台请求结果：track_id、期望状态、结果。
+    FavoriteFinished {
+        track_id: String,
+        desired: bool,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +183,10 @@ pub struct MusicApp {
     config: AppConfig,
     active_view: NavView,
     tracks: Vec<Track>,
+    albums: Vec<Album>,
+    artists: Vec<Artist>,
+    playlists: Vec<Playlist>,
+    favorites: HashSet<String>,
     engine: Box<dyn PlaybackEngine>,
     queue: PlayQueue,
     /// 解析播放地址阶段的错误（如未连接 Navidrome、预览歌曲、文件不存在），与内核错误一起显示在播放条。
@@ -194,6 +200,16 @@ pub struct MusicApp {
     field_focus: [FocusHandle; 3],
     /// 最近一次绘制时三个输入框的窗口内边界，用于点击定位光标与输入法候选窗定位。
     field_bounds: [Rc<RefCell<Option<Bounds<Pixels>>>>; 3],
+    /// 顶部搜索框状态与焦点。
+    search_box: SearchBox,
+    search_focus: FocusHandle,
+    search_focused: bool,
+    search_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    search_matches: SearchMatches,
+    /// 专辑 / 艺术家 / 歌单详情页（None 表示当前页面的列表态）。
+    detail: Option<DetailView>,
+    /// 当前歌曲是否已经提交过 scrobble（按曲库下标记录，切歌时重置）。
+    scrobble_sent_for: Option<usize>,
     /// 播放进度条与音量条的窗口内边界，用于点击定位跳转/调节音量。
     progress_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     volume_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -205,6 +221,8 @@ pub struct MusicApp {
     cursor_blink_at: Instant,
     worker_tx: Sender<WorkerEvent>,
     worker_rx: Receiver<WorkerEvent>,
+    /// 全局 Ctrl+K 聚焦搜索框的按键拦截器（随 MusicApp 存活）。
+    _search_shortcut: Subscription,
 }
 
 impl MusicApp {
@@ -228,6 +246,8 @@ impl MusicApp {
         } else {
             cached_tracks
         };
+        let extras = library::load_cached_extras(&db_path);
+        let favorites: HashSet<String> = extras.favorite_track_ids.into_iter().collect();
 
         let credential_store = CredentialStore::default_store();
         let mut notice = None;
@@ -270,12 +290,46 @@ impl MusicApp {
                 Box::new(UnavailableEngine::new(config.volume, error))
             }
         };
-        let queue = PlayQueue::new((0..tracks.len()).collect());
+        let default_queue = PlayQueue::new((0..tracks.len()).collect());
+        let queue = if tracks_are_demo {
+            default_queue
+        } else {
+            match QueueSnapshot::load_from(&config::queue_path()) {
+                Ok(snapshot) => {
+                    let indices = snapshot.resolve_indices(&tracks);
+                    if indices.is_empty() {
+                        default_queue
+                    } else {
+                        log::info(format!("已恢复上次播放队列：{} 首", indices.len()));
+                        PlayQueue::new(indices)
+                    }
+                }
+                Err(_) => default_queue,
+            }
+        };
+        let search_focus = cx.focus_handle();
+        let weak_self = cx.weak_entity();
+        let search_shortcut = cx.intercept_keystrokes(move |event, window, cx| {
+            let keystroke = &event.keystroke;
+            if keystroke.modifiers.control
+                && !keystroke.modifiers.alt
+                && keystroke.key.eq_ignore_ascii_case("k")
+            {
+                let _ = weak_self.update(cx, |app, cx| {
+                    app.focus_search(window, cx);
+                });
+                cx.stop_propagation();
+            }
+        });
 
         let mut app = Self {
             config,
             active_view: NavView::Songs,
             tracks,
+            albums: extras.albums,
+            artists: extras.artists,
+            playlists: extras.playlists,
+            favorites,
             engine,
             queue,
             playback_error: None,
@@ -286,6 +340,13 @@ impl MusicApp {
             settings_form,
             field_focus,
             field_bounds,
+            search_box: SearchBox::new(),
+            search_focus,
+            search_focused: false,
+            search_bounds: Rc::new(RefCell::new(None)),
+            search_matches: SearchMatches::default(),
+            detail: None,
+            scrobble_sent_for: None,
             progress_bounds,
             volume_bounds,
             worker_busy: None,
@@ -295,6 +356,7 @@ impl MusicApp {
             cursor_blink_at: Instant::now(),
             worker_tx,
             worker_rx,
+            _search_shortcut: search_shortcut,
         };
         app.start_ticker(cx);
         // 配置已完整且密码已保存、但没有本地缓存时，后台自动同步一次。
@@ -322,6 +384,7 @@ impl MusicApp {
                     if ended {
                         app.advance_after_end(cx);
                     }
+                    app.maybe_scrobble_current();
                     let mut had_events = false;
                     loop {
                         match app.worker_rx.try_recv() {
@@ -336,7 +399,7 @@ impl MusicApp {
                     if was_playing || ended || app.engine.state().playing || had_events {
                         cx.notify();
                     }
-                    if app.settings_form.focused.is_some()
+                    if (app.settings_form.focused.is_some() || app.search_focused)
                         && app.cursor_blink_at.elapsed() >= Duration::from_millis(530)
                     {
                         app.cursor_blink_visible = !app.cursor_blink_visible;
@@ -356,11 +419,258 @@ impl MusicApp {
     }
 
     pub(super) fn set_view(&mut self, view: NavView, cx: &mut Context<Self>) {
-        if self.active_view != view {
-            self.active_view = view;
+        let had_search = self.search_box.is_active() || self.search_focused;
+        let changed = self.active_view != view || self.detail.is_some() || had_search;
+        self.active_view = view;
+        self.detail = None;
+        self.clear_search();
+        if changed {
             log::info(format!("切换页面：{}", view.title()));
             cx.notify();
         }
+    }
+
+    pub(super) fn clear_search(&mut self) {
+        let had_query = !self.search_box.query.is_empty();
+        self.search_box.clear();
+        self.search_focused = false;
+        self.search_matches = SearchMatches::default();
+        if had_query {
+            log::info("清空搜索");
+        }
+    }
+
+    pub(super) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_form.blur();
+        self.search_focused = true;
+        self.search_box.focus();
+        self.search_focus.focus(window, cx);
+        self.reset_cursor_blink();
+        cx.notify();
+    }
+
+    /// 根据搜索框内容重新计算歌曲 / 专辑 / 艺术家匹配下标。
+    pub(super) fn refresh_search_results(&mut self) {
+        let query = self.search_box.trimmed().to_lowercase();
+        if query.is_empty() {
+            self.search_matches = SearchMatches::default();
+            return;
+        }
+        let contains = |text: &str| text.to_lowercase().contains(&query);
+        let song_indices = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| {
+                contains(&track.title) || contains(&track.artist) || contains(&track.album)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let album_indices = self
+            .albums
+            .iter()
+            .enumerate()
+            .filter(|(_, album)| contains(&album.name) || contains(&album.artist))
+            .map(|(index, _)| index)
+            .collect();
+        let artist_indices = self
+            .artists
+            .iter()
+            .enumerate()
+            .filter(|(_, artist)| contains(&artist.name))
+            .map(|(index, _)| index)
+            .collect();
+        self.search_matches = SearchMatches {
+            song_indices,
+            album_indices,
+            artist_indices,
+        };
+        log::info(format!(
+            "搜索「{}」：歌曲 {}、专辑 {}、艺术家 {}",
+            self.search_box.trimmed(),
+            self.search_matches.song_indices.len(),
+            self.search_matches.album_indices.len(),
+            self.search_matches.artist_indices.len()
+        ));
+    }
+
+    pub(super) fn open_detail(
+        &mut self,
+        detail: DetailView,
+        view: NavView,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_view = view;
+        self.detail = Some(detail);
+        self.clear_search();
+        log::info(format!("打开{}详情", view.title()));
+        cx.notify();
+    }
+
+    pub(super) fn close_detail(&mut self, cx: &mut Context<Self>) {
+        if self.detail.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 用给定曲库下标顺序替换播放队列，并从 `target`（全局下标）开始播放。
+    pub(super) fn play_in_context(
+        &mut self,
+        indices: Vec<usize>,
+        target: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !indices.contains(&target) || !self.tracks.get(target).is_some() {
+            return;
+        }
+        self.queue = PlayQueue::new(indices);
+        self.play_index(target, cx);
+    }
+
+    pub(super) fn save_queue(&self) {
+        let keys: Vec<String> = self
+            .queue
+            .items()
+            .iter()
+            .filter_map(|&index| self.tracks.get(index))
+            .map(crate::core::queue_store::track_key)
+            .collect();
+        if let Err(error) = QueueSnapshot::from_keys(keys).save_to(&config::queue_path()) {
+            log::warn(format!("保存播放队列失败：{error:#}"));
+        }
+    }
+
+    fn navidrome_credentials(&self) -> Option<(String, String, String)> {
+        if self.tracks_are_demo {
+            return None;
+        }
+        let password = self.settings_form.effective_password()?;
+        let server_url = self.config.navidrome.server_url.clone();
+        let username = self.config.navidrome.username.clone();
+        if server_url.trim().is_empty() || username.trim().is_empty() {
+            return None;
+        }
+        Some((server_url, username, password))
+    }
+
+    /// 在后台线程提交正在播放 / 完整播放（scrobble）上报，不阻塞界面。
+    fn spawn_scrobble(&self, track: &Track, submission: bool) {
+        if track.source != SourceKind::Navidrome || self.tracks_are_demo {
+            return;
+        }
+        let Some((server_url, username, password)) = self.navidrome_credentials() else {
+            return;
+        };
+        let song_id = track.id.clone();
+        let title = track.title.clone();
+        let spawn = std::thread::Builder::new()
+            .name("navidrome-scrobble".into())
+            .spawn(move || {
+                match NavidromeClient::new(&server_url, &username, &password) {
+                    Ok(client) => {
+                        if let Err(error) = client.scrobble(&song_id, submission) {
+                            log::warn(format!(
+                                "播放上报失败（{}）：{}",
+                                if submission { "完整播放" } else { "正在播放" },
+                                error
+                            ));
+                        } else if submission {
+                            log::info(format!("已上报播放记录：{title}"));
+                        }
+                    }
+                    Err(error) => log::warn(format!("播放上报客户端初始化失败：{error}")),
+                }
+            });
+        if let Err(error) = spawn {
+            log::warn(format!("启动播放上报线程失败：{error}"));
+        }
+    }
+
+    /// 播放达到一半时长或 4 分钟（取较早者）时提交一次 scrobble。
+    pub(super) fn maybe_scrobble_current(&mut self) {
+        let state = self.engine.state();
+        let Some(index) = state.current_index else {
+            return;
+        };
+        if self.scrobble_sent_for == Some(index) {
+            return;
+        }
+        let duration = if state.duration_secs > 0.0 {
+            state.duration_secs
+        } else {
+            self.tracks
+                .get(index)
+                .map(|track| track.duration_secs as f64)
+                .unwrap_or(0.0)
+        };
+        if duration <= 0.0 {
+            return;
+        }
+        let threshold = (duration * 0.5).min(240.0);
+        if state.position_secs >= threshold {
+            self.scrobble_sent_for = Some(index);
+            if let Some(track) = self.tracks.get(index).cloned() {
+                self.spawn_scrobble(&track, true);
+            }
+        }
+    }
+
+    /// 收藏 / 取消收藏当前正在播放的歌曲。
+    pub(super) fn toggle_current_favorite(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.engine.state().current_index else {
+            return;
+        };
+        self.toggle_favorite_at(index, cx);
+    }
+
+    pub(super) fn toggle_favorite_at(&mut self, track_index: usize, cx: &mut Context<Self>) {
+        let Some(track) = self.tracks.get(track_index).cloned() else {
+            return;
+        };
+        if track.source != SourceKind::Navidrome || self.tracks_are_demo {
+            log::info("预览歌曲不支持收藏");
+            return;
+        }
+        let Some((server_url, username, password)) = self.navidrome_credentials() else {
+            log::warn("收藏失败：缺少 Navidrome 连接信息或密码");
+            return;
+        };
+        let desired = !self.favorites.contains(&track.id);
+        if desired {
+            self.favorites.insert(track.id.clone());
+        } else {
+            self.favorites.remove(&track.id);
+        }
+        if let Ok(cache) = LibraryCache::open(&config::library_db_path()) {
+            if let Err(error) = cache.set_favorite(&track.id, desired) {
+                log::warn(format!("写入本地收藏缓存失败：{error:#}"));
+            }
+        }
+        log::info(format!(
+            "{}收藏：{} - {}",
+            if desired { "添加" } else { "取消" },
+            track.artist,
+            track.title
+        ));
+        let tx = self.worker_tx.clone();
+        let track_id = track.id.clone();
+        let spawn = std::thread::Builder::new()
+            .name("navidrome-star".into())
+            .spawn(move || {
+                let result = match NavidromeClient::new(&server_url, &username, &password) {
+                    Ok(client) => client.set_song_star(&track_id, desired).map_err(|e| e.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let _ = tx.send(WorkerEvent::FavoriteFinished {
+                    track_id,
+                    desired,
+                    result,
+                });
+            });
+        if let Err(error) = spawn {
+            log::warn(format!("启动收藏请求线程失败：{error}"));
+        }
+        cx.notify();
     }
 
     /// 加载并播放 `tracks[index]`：先解析带认证的音频流地址或本地文件路径，再交给 libmpv。
@@ -390,6 +700,9 @@ impl MusicApp {
         self.queue.start(index);
         self.engine
             .load(index, &uri, track.duration_secs as f64);
+        self.scrobble_sent_for = None;
+        self.spawn_scrobble(&track, false);
+        self.save_queue();
         log::info(format!("开始播放：{} - {}", track.artist, track.title));
         cx.notify();
     }
@@ -429,6 +742,13 @@ impl MusicApp {
         match library::load_cached_library(&config::library_db_path()) {
             Ok((tracks, stats)) => {
                 self.library_stats = stats;
+                let extras = library::load_cached_extras(&config::library_db_path());
+                self.albums = extras.albums;
+                self.artists = extras.artists;
+                self.playlists = extras.playlists;
+                self.favorites = extras.favorite_track_ids.into_iter().collect();
+                self.detail = None;
+                self.refresh_search_results();
                 if tracks.is_empty() {
                     self.tracks = demo::demo_tracks();
                     self.tracks_are_demo = true;
@@ -441,11 +761,31 @@ impl MusicApp {
                     self.tracks_are_demo = false;
                     log::info(format!("已从本地缓存加载歌曲 {} 首", self.tracks.len()));
                 }
-                // 曲库替换后旧索引失效：停止当前播放并按新列表重建队列。
+                // 曲库替换后旧索引失效：停止当前播放并按新列表重建队列（尽量恢复已保存队列）。
                 self.engine.stop();
-                self.queue = PlayQueue::new((0..self.tracks.len()).collect());
+                let full_queue = PlayQueue::new((0..self.tracks.len()).collect());
+                self.queue = if self.tracks_are_demo {
+                    full_queue
+                } else {
+                    match QueueSnapshot::load_from(&config::queue_path()) {
+                        Ok(snapshot) => {
+                            let indices = snapshot.resolve_indices(&self.tracks);
+                            if indices.is_empty() {
+                                full_queue
+                            } else {
+                                PlayQueue::new(indices)
+                            }
+                        }
+                        Err(_) => full_queue,
+                    }
+                };
                 self.playback_error = None;
-                log::info("曲库已替换，停止当前播放并重置播放队列");
+                self.scrobble_sent_for = None;
+                log::info(format!(
+                    "曲库已替换，停止当前播放并重置播放队列（{} 首）",
+                    self.queue.len()
+                ));
+                self.save_queue();
                 cx.notify();
                 true
             }
@@ -465,6 +805,7 @@ impl Render for MusicApp {
         let player_bar = self.render_player_bar(cx, &state);
 
         div()
+            .id("app-root")
             .flex()
             .flex_col()
             .size_full()

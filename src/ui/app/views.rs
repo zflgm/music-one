@@ -1,35 +1,66 @@
 use gpui::{
-    AnyElement, Context, Div, FontWeight, IntoElement, div, prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    Window, div, prelude::*, px, rgb, uniform_list,
 };
 
-use crate::core::clock;
 use crate::ui::{icons, theme};
 
-use super::{MusicApp, NavView};
+use super::text_input::{char_index_at_x_plain, register_search_input_canvas, render_search_field_content, search_scroll_offset};
+use super::{DetailView, MusicApp, NavView};
 
 impl MusicApp {
-    pub(super) fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
-        let subtitle = if self.active_view == NavView::Songs {
-            if self.tracks_are_demo {
+    pub(super) fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let (title, subtitle) = if self.search_box.is_active() {
+            (
+                "搜索结果".to_string(),
+                format!("关键词：{}", self.search_box.trimmed()),
+            )
+        } else if let Some((title, subtitle)) = self.detail_title_subtitle() {
+            (title, subtitle)
+        } else if self.active_view == NavView::Songs {
+            let subtitle = if self.tracks_are_demo {
                 format!("共 {} 首歌曲 · 预览数据", self.tracks.len())
             } else {
-                let sync_text = self
-                    .library_stats
-                    .last_sync_at
-                    .map(|timestamp| {
-                        format!(" · 上次同步 {}", clock::format_local_timestamp(timestamp))
-                    })
-                    .unwrap_or_default();
                 format!(
                     "共 {} 首歌曲 · 来源：Navidrome{}",
                     self.tracks.len(),
-                    sync_text
+                    self.sync_time_text()
                 )
-            }
+            };
+            (self.active_view.title().to_string(), subtitle)
+        } else if self.active_view == NavView::Albums {
+            (
+                self.active_view.title().to_string(),
+                format!("共 {} 张专辑 · 按艺术家排序", self.albums.len()),
+            )
+        } else if self.active_view == NavView::Artists {
+            (
+                self.active_view.title().to_string(),
+                format!("共 {} 位艺术家", self.artists.len()),
+            )
+        } else if self.active_view == NavView::Playlists {
+            (
+                self.active_view.title().to_string(),
+                format!("共 {} 个歌单", self.playlists.len()),
+            )
+        } else if self.active_view == NavView::Favorites {
+            (
+                self.active_view.title().to_string(),
+                format!("共 {} 首收藏歌曲", self.favorites.len()),
+            )
+        } else if self.active_view == NavView::Queue {
+            (
+                self.active_view.title().to_string(),
+                format!("当前队列 {} 首", self.queue.len()),
+            )
         } else {
-            self.active_view.subtitle().to_string()
+            (
+                self.active_view.title().to_string(),
+                self.active_view.subtitle().to_string(),
+            )
         };
 
+        let search_box = self.render_search_box(cx);
         let topbar = div()
             .h(px(72.))
             .flex_none()
@@ -50,7 +81,7 @@ impl MusicApp {
                             .text_size(px(21.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT))
-                            .child(self.active_view.title()),
+                            .child(title),
                     )
                     .child(
                         div()
@@ -60,12 +91,30 @@ impl MusicApp {
                             .child(subtitle),
                     ),
             )
-            .child(self.render_search_box());
+            .child(search_box);
 
-        let content = match self.active_view {
-            NavView::Songs => self.render_song_list(cx),
-            NavView::Settings => self.render_settings(cx),
-            view => self.render_placeholder(view),
+        let detail = self.detail.clone();
+        let content = if self.search_box.is_active() {
+            self.render_search_results(cx)
+        } else {
+            match self.active_view {
+                NavView::Songs => self.render_song_list(cx),
+                NavView::Albums => match detail {
+                    Some(DetailView::Album(id)) => self.render_album_detail(&id, cx),
+                    _ => self.render_albums(cx),
+                },
+                NavView::Artists => match detail {
+                    Some(DetailView::Artist(id)) => self.render_artist_detail(&id, cx),
+                    _ => self.render_artists(cx),
+                },
+                NavView::Playlists => match detail {
+                    Some(DetailView::Playlist(id)) => self.render_playlist_detail(&id, cx),
+                    _ => self.render_playlists(cx),
+                },
+                NavView::Favorites => self.render_favorites(cx),
+                NavView::Queue => self.render_queue(cx),
+                NavView::Settings => self.render_settings(cx),
+            }
         };
 
         div()
@@ -80,8 +129,54 @@ impl MusicApp {
             .into_any_element()
     }
 
-    fn render_search_box(&self) -> Div {
+    fn render_search_box(&self, cx: &mut Context<Self>) -> AnyElement {
+        let focused = self.search_focused;
+        let content = render_search_field_content(&self.search_box, focused, self.cursor_blink_visible);
+        let input_canvas = register_search_input_canvas(self, cx);
+        let has_query = !self.search_box.query.is_empty();
+
+        let trailing = if has_query {
+            div()
+                .id("search-clear")
+                .px(px(6.))
+                .h(px(20.))
+                .rounded_md()
+                .bg(rgb(theme::KEYCAP_BG))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::SURFACE_2)))
+                .text_size(px(11.))
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child("×")
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.clear_search();
+                    this.focus_search(window, cx);
+                    window.notify_text_input_changed(&this.search_focus);
+                    window.notify_text_selection_changed(&this.search_focus);
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .px(px(6.))
+                .h(px(20.))
+                .rounded_md()
+                .bg(rgb(theme::KEYCAP_BG))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("Ctrl K")
+                .into_any_element()
+        };
+
         div()
+            .id("global-search")
+            .relative()
             .w(px(300.))
             .h(px(36.))
             .flex_none()
@@ -89,31 +184,182 @@ impl MusicApp {
             .rounded_full()
             .bg(rgb(theme::SURFACE))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(if focused {
+                theme::ACCENT
+            } else {
+                theme::BORDER
+            }))
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(icons::icon(icons::SEARCH, 15.0, theme::TEXT_MUTED))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(12.5))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("搜索歌曲、艺术家、专辑"),
+            .track_focus(&self.search_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.handle_search_click(event, window, cx);
+                }),
             )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_search_key(event, window, cx);
+            }))
+            .child(icons::icon(
+                icons::SEARCH,
+                15.0,
+                if focused {
+                    theme::TEXT_SECONDARY
+                } else {
+                    theme::TEXT_MUTED
+                },
+            ))
             .child(
                 div()
-                    .px(px(6.))
-                    .h(px(20.))
-                    .rounded_md()
-                    .bg(rgb(theme::KEYCAP_BG))
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Ctrl K"),
+                    .overflow_hidden()
+                    .child(content)
+                    .child(input_canvas),
             )
+            .child(trailing)
+            .into_any_element()
+    }
+
+    fn handle_search_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_search(window, cx);
+        if event.click_count >= 2 {
+            self.search_box.select_all();
+        } else if let Some(bounds) = self.search_bounds.borrow().clone() {
+            let display = &self.search_box.query;
+            let scroll = search_scroll_offset(display, self.search_box.edit.cursor);
+            let local_x = (event.position.x - bounds.origin.x).as_f32() + scroll;
+            let char_index = char_index_at_x_plain(display, local_x);
+            self.search_box
+                .set_cursor_from_click(char_index, event.modifiers.shift);
+        }
+        window.notify_text_selection_changed(&self.search_focus);
+        cx.notify();
+    }
+
+    fn handle_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.search_focused {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let control = modifiers.control;
+        let alt = modifiers.alt;
+
+        if key == "escape" {
+            self.clear_search();
+            window.blur(cx);
+            self.reset_cursor_blink();
+            window.notify_text_input_changed(&self.search_focus);
+            window.notify_text_selection_changed(&self.search_focus);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if key == "enter" {
+            if let Some(&first) = self.search_matches.song_indices.first() {
+                let indices = self.search_matches.song_indices.clone();
+                self.play_in_context(indices, first, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        let mut text_changed = false;
+        let mut selection_changed = false;
+        let mut handled = false;
+        match key {
+            "backspace" => {
+                if !alt {
+                    text_changed = self.search_box.delete_backward();
+                    handled = true;
+                }
+            }
+            "delete" => {
+                if !alt {
+                    text_changed = self.search_box.delete_forward();
+                    handled = true;
+                }
+            }
+            "left" => {
+                if !alt {
+                    selection_changed = self.search_box.move_left(modifiers.shift, control);
+                    handled = true;
+                }
+            }
+            "right" => {
+                if !alt {
+                    selection_changed = self.search_box.move_right(modifiers.shift, control);
+                    handled = true;
+                }
+            }
+            "home" => {
+                selection_changed = self.search_box.move_home(modifiers.shift);
+                handled = true;
+            }
+            "end" => {
+                selection_changed = self.search_box.move_end(modifiers.shift);
+                handled = true;
+            }
+            _ if control && !alt => match key.to_ascii_lowercase().as_str() {
+                "a" => {
+                    self.search_box.select_all();
+                    selection_changed = true;
+                    handled = true;
+                }
+                "c" => {
+                    if let Some(text) = self.search_box.selected_text() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                    handled = true;
+                }
+                "x" => {
+                    if let Some(text) = self.search_box.cut_selection() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        text_changed = true;
+                    }
+                    handled = true;
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        text_changed = self.search_box.paste_text(&text);
+                    }
+                    handled = true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if !handled {
+            // 可打印字符与中文输入法交给平台文本输入路由（EntityInputHandler）。
+            return;
+        }
+        self.reset_cursor_blink();
+        if text_changed {
+            self.refresh_search_results();
+            window.notify_text_input_changed(&self.search_focus);
+        }
+        if text_changed || selection_changed {
+            window.notify_text_selection_changed(&self.search_focus);
+            cx.notify();
+        }
+        cx.stop_propagation();
     }
 
     fn render_song_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -182,7 +428,8 @@ impl MusicApp {
                             })
                             .on_click(move |_event, _window, cx| {
                                 row_entity.update(cx, |this, cx| {
-                                    this.play_index(index, cx);
+                                    let all_indices: Vec<usize> = (0..this.tracks.len()).collect();
+                                    this.play_in_context(all_indices, index, cx);
                                 });
                             })
                             .child(
@@ -278,62 +525,4 @@ impl MusicApp {
             .into_any_element()
     }
 
-    fn render_placeholder(&self, view: NavView) -> AnyElement {
-        div()
-            .flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(460.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(10.))
-                    .pb(px(40.))
-                    .child(
-                        div()
-                            .size(px(68.))
-                            .rounded_xl()
-                            .bg(rgb(theme::SURFACE))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icons::icon(view.icon(), 28.0, theme::TEXT_MUTED)),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .child(view.empty_title()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(19.))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .text_center()
-                            .child(view.empty_desc()),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .px(px(12.))
-                            .py(px(5.))
-                            .rounded_full()
-                            .bg(rgb(theme::SURFACE))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER))
-                            .text_size(px(11.))
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child("计划在后续批次接入"),
-                    ),
-            )
-            .into_any_element()
-    }
 }

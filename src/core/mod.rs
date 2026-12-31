@@ -6,5 +6,6 @@ pub mod library;
 pub mod log;
 pub mod models;
 pub mod navidrome;
+pub mod queue_store;
 pub mod source;
 pub mod sync;

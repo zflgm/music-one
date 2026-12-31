@@ -13,12 +13,12 @@
 | Batch 2 | 连接 Navidrome（Subsonic API / SQLite 缓存 / 凭据存储） | ✅ 已完成（真实 Navidrome 同步 4991 首验证通过） |
 | Batch 2.5 | 本地曲库（本地文件夹扫描与浏览） | 计划中 |
 | Batch 3 | 真正听歌（libmpv 播放、队列、自动下一首、seek、音量） | ✅ 已完成（真实曲库实机验证） |
-| Batch 4 | 曲库功能（搜索、专辑/艺术家页、歌单、收藏、scrobble） | 计划中 |
+| Batch 4 | 曲库功能（搜索、专辑/艺术家页、歌单、收藏、队列持久化、scrobble） | ✅ 已完成（真实曲库实机验证，歌单实机为空状态、接口由单测覆盖） |
 | Batch 5 | 听歌体验（封面缓存、本地歌词、浅色主题、快捷键、托盘、媒体键、迷你模式） | 计划中 |
 | Batch 5.5 | LX Music 兼容自定义音源（独立模式，需单独评估） | 计划中 |
 | Batch 6 | 打包交付（安装包或绿色版 + `libmpv-2.dll`、图标、README） | 计划中 |
 
-详细自测记录见 [docs/BATCH1_REPORT.md](docs/BATCH1_REPORT.md)、[docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)、[docs/BATCH3_REPORT.md](docs/BATCH3_REPORT.md)。
+详细自测记录见 [docs/BATCH1_REPORT.md](docs/BATCH1_REPORT.md)、[docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)、[docs/BATCH3_REPORT.md](docs/BATCH3_REPORT.md)、[docs/BATCH4_REPORT.md](docs/BATCH4_REPORT.md)。
 
 ## 曲库与音源
 
@@ -111,10 +111,22 @@ cargo test --offline
 - **错误处理**：解析音频地址失败、libmpv 加载/解码失败时停止播放并在播放条副标题以红色显示中文错误，日志记录原因；初始化失败使用兜底内核避免崩溃。
 - **验证**：`cargo build` 0 警告、`cargo test` 44 项全部通过；真实 Navidrome 曲库（4991 首）实机验证播放、暂停、切歌、seek、音量、暂停中切歌、播完自动下一首全部通过，详见 [docs/BATCH3_REPORT.md](docs/BATCH3_REPORT.md)。
 
+## Batch 4 已实现
+
+- **顶部真实搜索框**：支持点击聚焦、`Ctrl+K` 全局聚焦、光标闪烁（仅聚焦时）、选区、Home/End、方向键/Ctrl 按词移动、Delete/Backspace、Ctrl+A/C/X/V、粘贴、中文输入法预编辑与候选窗；`Esc` 清空并退出。
+- **搜索结果**：本地实时筛选歌曲（标题/艺术家/专辑）、专辑（名称/艺术家）、艺术家（姓名）；歌曲以全部匹配项作为播放队列（Enter 播放首条），点击专辑/艺术家结果进入详情。
+- **专辑页**：2986 张专辑虚拟列表与专辑详情（信息 + 歌曲列表，以本专辑为播放上下文）。
+- **艺术家页**：1097 位艺术家虚拟列表与详情（专辑标签可跳转 + 该艺术家歌曲列表）。
+- **歌单**：同步 Navidrome `getPlaylists/getPlaylist` 写入 SQLite（`playlists`/`playlist_tracks`），歌单列表与详情按服务端顺序播放；当前账号 0 个歌单，空状态提示重新同步。
+- **收藏**：同步 `getStarred2` 到本地 `favorites`；播放条爱心与歌曲行爱心可收藏/取消收藏，后台调用 `star/unstar`，失败回滚；收藏页可播放与取消。
+- **队列页面与持久化**：显示队列顺序、当前播放项与序号、点击任意项播放；队列按 `navidrome:<song-id>` 写入 `%APPDATA%\MusicOne\queue.json`，重启后自动映射恢复并跳过已删除歌曲。
+- **播放上报**：播放开始时后台 `scrobble(submission=false)`，播放进度达到 `min(50%, 4 分钟)` 时提交一次 `scrobble(submission=true)`。
+- **验证**：`cargo build` 0 警告、`cargo test` 53 项全部通过；真实曲库（4991 首）实机验证同步（含新接口）、专辑/艺术家/收藏/队列页面、搜索与快捷键、收藏与取消、队列重启恢复、播放上报，详见 [docs/BATCH4_REPORT.md](docs/BATCH4_REPORT.md)。
+
 ## 说明
 
-- 顶部搜索框目前只是样式，不接收输入；Batch 4 实现真实搜索。
-- 专辑 / 艺术家 / 歌单 / 收藏 / 队列页暂时仍是占位页；歌单、收藏、搜索、队列页与播放持久化在 Batch 4 实现。
+- 封面图尚未加载，专辑/歌曲仍使用图标占位；封面缓存与歌词、浅色主题等一起放到 Batch 5。
+- 队列页暂不支持拖拽排序或删除单项；随机/循环模式留到 Batch 5。
 - 无缓存时的 128 首预览歌曲没有真实音频，点击会在播放条提示先连接 Navidrome 同步曲库。
 - `vendor/mpv/libmpv-2.dll`（约 117 MB）超出 GitHub 单文件限制，不纳入 Git；本地保留在 `vendor/mpv/`，后续可在 Release 或文档中提供下载方式。
 - 当前没有 Git 远端仓库；等正式发版时再建 GitHub 仓库并推送。
