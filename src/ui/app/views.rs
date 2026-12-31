@@ -61,6 +61,38 @@ impl MusicApp {
         };
 
         let search_box = self.render_search_box(cx);
+        let mut topbar_right = div().flex().items_center().gap(px(10.));
+        if self.config.show_random_all
+            && self.active_view == NavView::Songs
+            && !self.search_box.is_active()
+        {
+            topbar_right = topbar_right.child(
+                div()
+                    .id("random-all-button")
+                    .h(px(32.))
+                    .px(px(12.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(theme::ACCENT()))
+                    .bg(rgb(theme::ACCENT_DIM()))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::ROW_HOVER())))
+                    .child(icons::icon(icons::SHUFFLE, 14.0, theme::ACCENT_SOFT()))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::ACCENT_SOFT()))
+                            .child("随机播放全部"),
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.play_shuffle_all(cx);
+                    })),
+            );
+        }
+        topbar_right = topbar_right.child(search_box);
         let topbar = div()
             .h(px(72.))
             .flex_none()
@@ -91,7 +123,7 @@ impl MusicApp {
                             .child(subtitle),
                     ),
             )
-            .child(search_box);
+            .child(topbar_right);
 
         let detail = self.detail.clone();
         let content = if self.search_box.is_active() {

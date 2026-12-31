@@ -1,13 +1,32 @@
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, canvas, div, img,
-    prelude::*, px, relative, rgb,
+    AnyElement, AnyView, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, Render,
+    Window, canvas, div, img, prelude::*, px, relative, rgb,
 };
 
 use crate::core::{config, log, models::format_position};
-use crate::player::PlayerState;
+use crate::player::{PlayerState, RepeatMode};
 use crate::ui::{icons, theme};
 
 use super::MusicApp;
+
+struct TooltipLabel {
+    text: &'static str,
+}
+
+impl Render for TooltipLabel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(theme::SURFACE_2()))
+            .border_1()
+            .border_color(rgb(theme::BORDER()))
+            .text_size(px(11.))
+            .text_color(rgb(theme::TEXT()))
+            .child(self.text)
+    }
+}
 
 impl MusicApp {
     pub(super) fn render_player_bar(
@@ -148,14 +167,101 @@ impl MusicApp {
             .child(icons::icon(icons::NEXT, 16.0, theme::TEXT_SECONDARY()))
             .on_click(cx.listener(|this, _event, _window, cx| this.play_relative(1, cx)));
 
+        let shuffle_on = self.queue.shuffle();
+        let shuffle_button = div()
+            .id("player-shuffle")
+            .size(px(30.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::SURFACE_2())))
+            .child(icons::icon(
+                icons::SHUFFLE,
+                15.0,
+                if shuffle_on {
+                    theme::ACCENT()
+                } else {
+                    theme::TEXT_MUTED()
+                },
+            ))
+            .tooltip(move |_window, cx| {
+                AnyView::from(cx.new(|_cx| TooltipLabel {
+                    text: if shuffle_on {
+                        "随机播放：已开启（点击关闭并恢复原队列顺序）"
+                    } else {
+                        "随机播放：已关闭（点击开启）"
+                    },
+                }))
+            })
+            .on_click(cx.listener(|this, _event, _window, cx| this.toggle_shuffle(cx)));
+
+        let repeat = self.queue.repeat_mode();
+        let repeat_color = if repeat == RepeatMode::Off {
+            theme::TEXT_MUTED()
+        } else {
+            theme::ACCENT()
+        };
+        let repeat_inner = if repeat == RepeatMode::One {
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icons::icon(icons::REPEAT, 15.0, repeat_color))
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(-2.))
+                        .right(px(-4.))
+                        .px(px(2.))
+                        .rounded(px(3.))
+                        .bg(rgb(theme::BG()))
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::ACCENT()))
+                        .child("1"),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icons::icon(icons::REPEAT, 15.0, repeat_color))
+                .into_any_element()
+        };
+        let repeat_tip = match repeat {
+            RepeatMode::Off => "循环：关闭（点击切换为列表循环）",
+            RepeatMode::All => "循环：列表循环（点击切换为单曲循环）",
+            RepeatMode::One => "循环：单曲循环（点击切换为关闭）",
+        };
+        let repeat_button = div()
+            .id("player-repeat")
+            .size(px(30.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::SURFACE_2())))
+            .child(repeat_inner)
+            .tooltip(move |_window, cx| {
+                AnyView::from(cx.new(|_cx| TooltipLabel { text: repeat_tip }))
+            })
+            .on_click(cx.listener(|this, _event, _window, cx| this.toggle_repeat(cx)));
+
         let controls = div()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(18.))
+            .gap(px(12.))
+            .child(shuffle_button)
             .child(prev_button)
             .child(play_button)
-            .child(next_button);
+            .child(next_button)
+            .child(repeat_button);
 
         let progress_bounds = self.progress_bounds.clone();
         let progress_canvas = canvas(
@@ -392,6 +498,7 @@ impl MusicApp {
         let ratio = (relative_x / width).clamp(0.0, 1.0) as f64;
         let target = duration * ratio;
         self.engine.seek_to(target);
+        self.save_queue();
         log::info(format!("跳转播放进度：{target:.1} / {duration:.1} 秒"));
         cx.notify();
     }

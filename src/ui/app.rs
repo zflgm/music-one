@@ -270,6 +270,12 @@ pub struct MusicApp {
     tray_rx: Option<Receiver<TrayCommand>>,
     /// 静音前音量（用于恢复）。
     muted_volume: Option<f64>,
+    /// 启动/刷新曲库后待恢复的播放进度（挂接窗口后执行）。
+    pending_restore_position: Option<f64>,
+    /// 队列页“清空队列”二次确认状态。
+    queue_clear_confirm: bool,
+    /// 上次把播放进度写入队列文件的时间（播放中定期保存）。
+    last_queue_save: Instant,
 }
 
 impl MusicApp {
@@ -344,20 +350,22 @@ impl MusicApp {
             }
         };
         let default_queue = PlayQueue::new((0..tracks.len()).collect());
-        let queue = if tracks_are_demo {
-            default_queue
+        let (queue, pending_restore_position) = if tracks_are_demo {
+            (default_queue, None)
         } else {
             match QueueSnapshot::load_from(&config::queue_path()) {
                 Ok(snapshot) => {
-                    let indices = snapshot.resolve_indices(&tracks);
-                    if indices.is_empty() {
-                        default_queue
-                    } else {
-                        log::info(format!("已恢复上次播放队列：{} 首", indices.len()));
-                        PlayQueue::new(indices)
-                    }
+                    let resolved = snapshot.resolve(&tracks);
+                    let restore_position = resolved.queue.current().map(|_| resolved.position_secs);
+                    log::info(format!(
+                        "已恢复上次播放队列：{} 首（{}，{}）",
+                        resolved.queue.len(),
+                        if resolved.queue.shuffle() { "随机开启" } else { "随机关闭" },
+                        resolved.queue.repeat_mode().label()
+                    ));
+                    (resolved.queue, restore_position)
                 }
-                Err(_) => default_queue,
+                Err(_) => (default_queue, None),
             }
         };
         let search_focus = cx.focus_handle();
@@ -429,6 +437,9 @@ impl MusicApp {
             setting_min_size: false,
             tray_rx,
             muted_volume: None,
+            pending_restore_position,
+            queue_clear_confirm: false,
+            last_queue_save: Instant::now(),
         };
         app.start_ticker(cx);
         // 配置已完整且密码已保存、但没有本地缓存时，后台自动同步一次。
@@ -458,6 +469,14 @@ impl MusicApp {
             app.handle_window_bounds(window);
         });
         self._bounds_sub = Some(bounds_sub);
+
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = weak_close.update(cx, |app, _cx| app.save_queue());
+            true
+        });
+
+        self.restore_paused_playback(cx);
     }
 
     fn resolve_light(&self) -> bool {
@@ -489,6 +508,22 @@ impl MusicApp {
         }
         log::info(format!("切换主题：{}", theme_preference_label(preference)));
         self.apply_theme(cx);
+    }
+
+    /// 设置页开关：是否在「全部歌曲」页显示「随机播放全部」按钮（默认关闭）。
+    pub(super) fn set_show_random_all(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.show_random_all == enabled {
+            return;
+        }
+        self.config.show_random_all = enabled;
+        if let Err(error) = self.config.save_to(&config::config_path()) {
+            log::warn(format!("保存随机播放全部设置失败：{error:#}"));
+        }
+        log::info(format!(
+            "「随机播放全部」按钮：{}",
+            if enabled { "显示" } else { "隐藏" }
+        ));
+        cx.notify();
     }
 
     /// 处理窗口尺寸变化：普通模式保持最小 1024×660，迷你模式允许紧凑尺寸。
@@ -698,6 +733,13 @@ impl MusicApp {
                         app.handle_tray_command(command, cx);
                     }
                     app.update_lyrics_highlight();
+                    if app.engine.state().playing
+                        && app.queue.current().is_some()
+                        && app.last_queue_save.elapsed() >= Duration::from_secs(10)
+                    {
+                        app.save_queue();
+                        app.last_queue_save = Instant::now();
+                    }
                     if was_playing || ended || app.engine.state().playing || had_events {
                         cx.notify();
                     }
@@ -913,30 +955,195 @@ impl MusicApp {
     }
 
     /// 用给定曲库下标顺序替换播放队列，并从 `target`（全局下标）开始播放。
+    ///
+    /// 随机模式开启时：点击的歌曲立即播放，其余曲目随机排到后面。
     pub(super) fn play_in_context(
         &mut self,
         indices: Vec<usize>,
         target: usize,
         cx: &mut Context<Self>,
     ) {
-        if !indices.contains(&target) || !self.tracks.get(target).is_some() {
+        if !indices.contains(&target) || self.tracks.get(target).is_none() {
             return;
         }
-        self.queue = PlayQueue::new(indices);
-        self.play_index(target, cx);
+        let repeat = self.queue.repeat_mode();
+        let shuffle = self.queue.shuffle();
+        self.queue = PlayQueue::from_list_clicked(indices, target, shuffle, repeat);
+        self.queue_clear_confirm = false;
+        if let Some(position) = self.queue.position() {
+            self.play_queue_position(position, cx);
+        } else {
+            self.play_track_index(target, cx);
+        }
+    }
+
+    /// 随机播放全部：以当前全部歌曲为新队列，开启随机并从第一首随机曲开始播放。
+    pub(super) fn play_shuffle_all(&mut self, cx: &mut Context<Self>) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        let repeat = self.queue.repeat_mode();
+        let mut queue = PlayQueue::new((0..self.tracks.len()).collect());
+        queue.set_repeat(repeat);
+        queue.shuffle_all();
+        self.queue = queue;
+        self.queue_clear_confirm = false;
+        log::info(format!("随机播放全部：共 {} 首", self.tracks.len()));
+        self.play_queue_position(0, cx);
+    }
+
+    /// 按当前队列顺序播放指定位置（支持同一首歌重复排队）。
+    pub(super) fn play_queue_position(&mut self, position: usize, cx: &mut Context<Self>) {
+        if !self.queue.set_position(position) {
+            return;
+        }
+        let Some(index) = self.queue.current() else {
+            return;
+        };
+        self.play_track_index(index, cx);
+    }
+
+    pub(super) fn toggle_repeat(&mut self, cx: &mut Context<Self>) {
+        let mode = self.queue.cycle_repeat();
+        log::info(format!("循环模式：{}", mode.label()));
+        self.save_queue();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        let target = !self.queue.shuffle();
+        let enabled = self.queue.set_shuffle(target);
+        log::info(format!(
+            "随机播放：{}",
+            if enabled { "开启" } else { "关闭（恢复原队列顺序）" }
+        ));
+        self.save_queue();
+        cx.notify();
+    }
+
+    /// 从队列移除指定位置；若移除的是正在播放的曲目，自动播放下一首或停止。
+    pub(super) fn remove_queue_item(&mut self, position: usize, cx: &mut Context<Self>) {
+        let Some(outcome) = self.queue.remove_at(position) else {
+            return;
+        };
+        self.queue_clear_confirm = false;
+        log::info(format!("从队列移除第 {} 首", position + 1));
+        if outcome.removed_current {
+            if let Some(next_position) = outcome.next_position {
+                self.play_queue_position(next_position, cx);
+            } else {
+                self.engine.stop();
+                self.playback_error = None;
+                self.scrobble_sent_for = None;
+                log::info("当前曲目已从队列移除且队列为空，停止播放");
+                self.save_queue();
+                cx.notify();
+            }
+        } else {
+            self.save_queue();
+            cx.notify();
+        }
+    }
+
+    /// 队列页上移 / 下移一项（`delta` 为 -1 或 1），播放不中断。
+    pub(super) fn move_queue_item(&mut self, position: usize, delta: isize, cx: &mut Context<Self>) {
+        let moved = match delta {
+            d if d < 0 => self.queue.move_up(position),
+            d if d > 0 => self.queue.move_down(position),
+            _ => false,
+        };
+        if moved {
+            log::info(format!(
+                "调整队列顺序：第 {} 首{}",
+                position + 1,
+                if delta < 0 { "上移" } else { "下移" }
+            ));
+            self.save_queue();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn request_clear_queue(&mut self, cx: &mut Context<Self>) {
+        if !self.queue.is_empty() && !self.queue_clear_confirm {
+            self.queue_clear_confirm = true;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_clear_queue(&mut self, cx: &mut Context<Self>) {
+        if self.queue_clear_confirm {
+            self.queue_clear_confirm = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn confirm_clear_queue(&mut self, cx: &mut Context<Self>) {
+        self.queue.clear();
+        self.queue_clear_confirm = false;
+        self.engine.stop();
+        self.playback_error = None;
+        self.scrobble_sent_for = None;
+        log::info("已清空播放队列并停止播放");
+        self.save_queue();
+        cx.notify();
     }
 
     pub(super) fn save_queue(&self) {
-        let keys: Vec<String> = self
-            .queue
-            .items()
-            .iter()
-            .filter_map(|&index| self.tracks.get(index))
-            .map(crate::core::queue_store::track_key)
-            .collect();
-        if let Err(error) = QueueSnapshot::from_keys(keys).save_to(&config::queue_path()) {
+        let state = self.engine.state();
+        let position_secs = if self.queue.current().is_some()
+            && state.current_index == self.queue.current()
+        {
+            state.position_secs
+        } else {
+            0.0
+        };
+        let snapshot = QueueSnapshot::from_queue(&self.queue, &self.tracks, position_secs);
+        if let Err(error) = snapshot.save_to(&config::queue_path()) {
             log::warn(format!("保存播放队列失败：{error:#}"));
         }
+    }
+
+    /// 启动或刷新曲库后，把上次听的那首歌加载到上次进度并保持暂停。
+    fn restore_paused_playback(&mut self, cx: &mut Context<Self>) {
+        let Some(saved_position) = self.pending_restore_position.take() else {
+            return;
+        };
+        if self.tracks_are_demo {
+            return;
+        }
+        let Some(index) = self.queue.current() else {
+            cx.notify();
+            return;
+        };
+        let Some(track) = self.tracks.get(index).cloned() else {
+            return;
+        };
+        let password = self.settings_form.effective_password();
+        let uri = match resolve_track_uri(
+            &track,
+            &self.config.navidrome.server_url,
+            &self.config.navidrome.username,
+            password.as_deref(),
+        ) {
+            Ok(uri) => uri,
+            Err(message) => {
+                log::warn(format!("恢复上次播放位置失败：{message}"));
+                cx.notify();
+                return;
+            }
+        };
+        let duration = track.duration_secs as f64;
+        let start = clamp_restore_position(saved_position, duration);
+        self.engine.load_paused(index, &uri, duration, start);
+        self.playback_error = None;
+        self.scrobble_sent_for = None;
+        self.load_lyrics_for(&track, cx);
+        log::info(format!(
+            "已恢复上次播放进度：{} - {}（{:.0} 秒，暂停）",
+            track.artist, track.title, start
+        ));
+        self.last_queue_save = Instant::now();
+        cx.notify();
     }
 
     fn navidrome_credentials(&self) -> Option<(String, String, String)> {
@@ -1073,7 +1280,8 @@ impl MusicApp {
     }
 
     /// 加载并播放 `tracks[index]`：先解析带认证的音频流地址或本地文件路径，再交给 libmpv。
-    pub(super) fn play_index(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// 队列当前位置由调用方（`play_queue_position` / `play_in_context`）设置。
+    fn play_track_index(&mut self, index: usize, cx: &mut Context<Self>) {
         // 点歌后退出输入状态，避免空格 / M 等全局快捷键继续被输入框吞掉。
         if self.search_focused || self.settings_form.focused.is_some() {
             self.search_box.blur();
@@ -1102,44 +1310,76 @@ impl MusicApp {
             }
         };
         self.playback_error = None;
-        self.queue.start(index);
-        self.engine
-            .load(index, &uri, track.duration_secs as f64);
+        self.engine.load(index, &uri, track.duration_secs as f64);
         self.scrobble_sent_for = None;
         self.spawn_scrobble(&track, false);
         self.save_queue();
         self.load_lyrics_for(&track, cx);
-        log::info(format!("开始播放：{} - {}", track.artist, track.title));
+        log::info(format!(
+            "开始播放：{} - {}（队列第 {}/{} 首，{}，{}）",
+            track.artist,
+            track.title,
+            self.queue.position().map(|p| p + 1).unwrap_or(0),
+            self.queue.len(),
+            self.queue.repeat_mode().label(),
+            if self.queue.shuffle() { "随机开启" } else { "随机关闭" }
+        ));
         cx.notify();
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        if self.engine.state().current_index.is_none() {
-            if let Some(first) = self.queue.first() {
-                self.play_index(first, cx);
+        let state = self.engine.state().clone();
+        if state.current_index.is_none() {
+            let position = self
+                .queue
+                .position()
+                .or_else(|| if self.queue.is_empty() { None } else { Some(0) });
+            if let Some(position) = position {
+                self.play_queue_position(position, cx);
+            }
+            return;
+        }
+        // 队列播完后停在末尾（或恢复的进度已到曲尾）：再按播放从头重播当前曲。
+        let at_end = !state.playing
+            && state.duration_secs > 0.0
+            && state.position_secs >= state.duration_secs - 0.5;
+        if at_end {
+            if let Some(position) = self.queue.position() {
+                self.play_queue_position(position, cx);
             }
             return;
         }
         self.engine.toggle();
         let playing = self.engine.state().playing;
         log::info(if playing { "继续播放" } else { "暂停播放" });
+        self.save_queue();
         cx.notify();
     }
 
     fn play_relative(&mut self, offset: isize, cx: &mut Context<Self>) {
-        let index = match offset {
-            -1 => self.queue.peek_previous(),
-            1 => self.queue.peek_next(),
+        let position = match offset {
+            -1 => self.queue.previous_position(),
+            1 => self.queue.next_position(),
             _ => None,
         };
-        if let Some(index) = index {
-            self.play_index(index, cx);
+        if let Some(position) = position {
+            self.play_queue_position(position, cx);
+        } else {
+            log::info(format!(
+                "已到队列{}（{}），未切换曲目",
+                if offset < 0 { "开头" } else { "末尾" },
+                self.queue.repeat_mode().label()
+            ));
         }
     }
 
     fn advance_after_end(&mut self, cx: &mut Context<Self>) {
-        if let Some(next) = self.queue.peek_next() {
-            self.play_index(next, cx);
+        if let Some(next_position) = self.queue.next_after_end_position() {
+            self.play_queue_position(next_position, cx);
+        } else {
+            log::info("队列播放结束（循环关闭），停在当前曲目末尾");
+            self.save_queue();
+            cx.notify();
         }
     }
 
@@ -1167,30 +1407,38 @@ impl MusicApp {
                     self.tracks_are_demo = false;
                     log::info(format!("已从本地缓存加载歌曲 {} 首", self.tracks.len()));
                 }
-                // 曲库替换后旧索引失效：停止当前播放并按新列表重建队列（尽量恢复已保存队列）。
+                // 曲库替换后旧索引失效：停止当前播放并按新列表重建队列。
+                // 若队列文件存在，保留原顺序/随机序/循环模式，并把上次曲目恢复到原进度（暂停）。
                 self.engine.stop();
                 let full_queue = PlayQueue::new((0..self.tracks.len()).collect());
-                self.queue = if self.tracks_are_demo {
-                    full_queue
+                let restore_position = if self.tracks_are_demo {
+                    self.queue = full_queue;
+                    None
                 } else {
                     match QueueSnapshot::load_from(&config::queue_path()) {
                         Ok(snapshot) => {
-                            let indices = snapshot.resolve_indices(&self.tracks);
-                            if indices.is_empty() {
-                                full_queue
-                            } else {
-                                PlayQueue::new(indices)
-                            }
+                            let resolved = snapshot.resolve(&self.tracks);
+                            let restore = resolved.queue.current().map(|_| resolved.position_secs);
+                            self.queue = resolved.queue;
+                            restore
                         }
-                        Err(_) => full_queue,
+                        Err(_) => {
+                            self.queue = full_queue;
+                            None
+                        }
                     }
                 };
+                self.pending_restore_position = restore_position;
+                self.queue_clear_confirm = false;
                 self.playback_error = None;
                 self.scrobble_sent_for = None;
                 log::info(format!(
-                    "曲库已替换，停止当前播放并重置播放队列（{} 首）",
+                    "曲库已刷新，已停止当前播放并按新曲库重置播放队列（{} 首）",
                     self.queue.len()
                 ));
+                if self.pending_restore_position.is_some() {
+                    self.restore_paused_playback(cx);
+                }
                 self.save_queue();
                 cx.notify();
                 true
@@ -1246,5 +1494,37 @@ fn theme_preference_label(preference: ThemePreference) -> &'static str {
         ThemePreference::Dark => "深色",
         ThemePreference::Light => "浅色",
         ThemePreference::System => "跟随系统",
+    }
+}
+
+/// 恢复播放进度时把秒数限制在曲目有效范围内；接近曲尾时从头开始。
+fn clamp_restore_position(position: f64, duration: f64) -> f64 {
+    if !position.is_finite() || position <= 0.0 {
+        return 0.0;
+    }
+    if duration > 1.0 {
+        let clamped = position.min(duration - 1.0);
+        if clamped >= 0.0 {
+            clamped
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_restore_position;
+
+    #[test]
+    fn restore_position_is_clamped_to_track_range() {
+        assert_eq!(clamp_restore_position(0.0, 200.0), 0.0);
+        assert_eq!(clamp_restore_position(-5.0, 200.0), 0.0);
+        assert_eq!(clamp_restore_position(f64::NAN, 200.0), 0.0);
+        assert_eq!(clamp_restore_position(45.0, 200.0), 45.0);
+        assert_eq!(clamp_restore_position(199.8, 200.0), 199.0);
+        assert_eq!(clamp_restore_position(20.0, 0.0), 0.0);
     }
 }

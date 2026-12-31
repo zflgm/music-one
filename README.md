@@ -15,10 +15,11 @@
 | Batch 3 | 真正听歌（libmpv 播放、队列、自动下一首、seek、音量） | ✅ 已完成（真实曲库实机验证） |
 | Batch 4 | 曲库功能（搜索、专辑/艺术家页、歌单、收藏、队列持久化、scrobble） | ✅ 已完成（真实曲库实机验证，歌单实机为空状态、接口由单测覆盖） |
 | Batch 5 | 听歌体验（封面缓存、本地歌词、浅色主题、快捷键、托盘、媒体键、迷你模式） | ✅ 已完成（真实曲库实机验证，含歌词加载与迷你模式） |
+| 功能打磨 F1 | 播放模式与队列（循环三态、随机、队列操作、持久化恢复） | ✅ 已完成（真实曲库实机验证，67 项单测通过） |
 | Batch 5.5 | LX Music 兼容自定义音源（独立模式，需单独评估） | 计划中 |
 | Batch 6 | 打包交付（安装包或绿色版 + `libmpv-2.dll`、图标、README） | 计划中 |
 
-详细自测记录见 [docs/BATCH1_REPORT.md](docs/BATCH1_REPORT.md)、[docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)、[docs/BATCH3_REPORT.md](docs/BATCH3_REPORT.md)、[docs/BATCH4_REPORT.md](docs/BATCH4_REPORT.md)、[docs/BATCH5_REPORT.md](docs/BATCH5_REPORT.md)。
+详细自测记录见 [docs/BATCH1_REPORT.md](docs/BATCH1_REPORT.md)、[docs/BATCH2_REPORT.md](docs/BATCH2_REPORT.md)、[docs/BATCH3_REPORT.md](docs/BATCH3_REPORT.md)、[docs/BATCH4_REPORT.md](docs/BATCH4_REPORT.md)、[docs/BATCH5_REPORT.md](docs/BATCH5_REPORT.md)、[docs/F1_REPORT.md](docs/F1_REPORT.md)。
 
 ## 曲库与音源
 
@@ -133,10 +134,20 @@ cargo test --offline
 - **迷你模式**：420×150 紧凑播放器，封面、歌曲信息、收藏、控制按钮、可点击进度条、歌词按钮与退出；窗口置顶，可一键恢复普通窗口。
 - **验证**：`cargo build` 0 警告、`cargo test` 58 项全部通过；真实曲库（4991 首）实机验证深 / 浅色标题栏、封面加载、歌词面板（《遥远的你》52 行同步歌词）与空歌词状态、快捷键、媒体键、迷你模式，详见 [docs/BATCH5_REPORT.md](docs/BATCH5_REPORT.md)。
 
+## 功能打磨 F1 已实现：播放模式与队列
+
+- **循环三态**：播放条循环按钮切换 关 / 列表循环（默认）/ 单曲循环；单曲循环图标带“1”角标，中文悬停提示。
+- **随机播放**：播放条随机按钮开关；双队列 `PlayQueue` 同时保留原序与随机序，关闭随机后按当前曲恢复原序，不打断当前播放。
+- **随机播放全部**：设置页「外观与播放」新增开关（默认关闭）；打开后在「全部歌曲」页顶栏显示“随机播放全部”按钮。
+- **队列页操作**：每行支持上移 / 下移 / 移除（不拖拽）；顶部显示循环、随机状态与清空队列（二次确认后停止播放）。
+- **持久化恢复**：`queue.json` 保存原序、随机序、当前曲、进度秒数、循环与随机状态；重启定位到上次曲目并暂停在上一进度，点播放继续；兼容旧版队列文件；播放中每 10 秒保存、关闭窗口时保存。
+- **内核能力**：`insert_next`（下一首播放）、`append`（加入队尾）已提供，右键菜单入口在 F2 接入。
+- **验证**：`cargo build` 0 警告、`cargo test` 67 项全部通过；真实曲库实机验证循环三态、随机还原、队列移动 / 移除 / 清空、重启恢复暂停与继续播放、设置开关与随机播放全部，详见 [docs/F1_REPORT.md](docs/F1_REPORT.md) 与 [docs/F1_QUEUE_PLAYBACK_SCOPE.md](docs/F1_QUEUE_PLAYBACK_SCOPE.md)。
+
 ## 说明
 
 - 封面缓存、歌词、浅色主题、快捷键、托盘、媒体键、迷你模式已在 Batch 5 完成。
-- 队列页暂不支持拖拽排序或删除单项；随机 / 循环模式尚未实现，留待后续打磨。
+- 队列页支持上移 / 下移 / 移除单首 / 清空与循环 / 随机模式；拖拽排序、多选批量操作与队列云端同步不在当前阶段。
 - 无缓存时的 128 首预览歌曲没有真实音频，点击会在播放条提示先连接 Navidrome 同步曲库。
 - `vendor/mpv/libmpv-2.dll`（约 117 MB）超出 GitHub 单文件限制，不纳入 Git；本地保留在 `vendor/mpv/`，后续可在 Release 或文档中提供下载方式。
 - 远端仓库：`https://github.com/zflgm/music-one`（公开，`main` 分支）。

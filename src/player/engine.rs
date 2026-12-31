@@ -48,6 +48,9 @@ pub trait PlaybackEngine {
     /// 加载并开始播放队列中的某一首；`uri` 为带认证的 stream URL 或本地文件路径。
     fn load(&mut self, index: usize, uri: &str, duration_secs: f64);
 
+    /// 加载某一首并定位到 `position_secs`，保持暂停（用于启动恢复上次播放进度）。
+    fn load_paused(&mut self, index: usize, uri: &str, duration_secs: f64, position_secs: f64);
+
     /// 停止当前播放并回到未播放状态。
     fn stop(&mut self);
 
@@ -96,6 +99,18 @@ impl PlaybackEngine for MockEngine {
         self.state.position_secs = 0.0;
         self.state.duration_secs = duration_secs.max(0.0);
         self.state.playing = true;
+        self.state.error = None;
+    }
+
+    fn load_paused(&mut self, index: usize, _uri: &str, duration_secs: f64, position_secs: f64) {
+        self.state.current_index = Some(index);
+        self.state.duration_secs = duration_secs.max(0.0);
+        self.state.position_secs = if position_secs.is_finite() {
+            position_secs.clamp(0.0, self.state.duration_secs.max(0.0))
+        } else {
+            0.0
+        };
+        self.state.playing = false;
         self.state.error = None;
     }
 
@@ -185,6 +200,10 @@ impl PlaybackEngine for UnavailableEngine {
         self.state.error = Some(self.reason.clone());
     }
 
+    fn load_paused(&mut self, _index: usize, _uri: &str, _duration_secs: f64, _position_secs: f64) {
+        self.state.error = Some(self.reason.clone());
+    }
+
     fn stop(&mut self) {
         self.state.current_index = None;
         self.state.playing = false;
@@ -266,6 +285,22 @@ mod tests {
         engine.seek_to(12.5);
         assert_eq!(engine.state().position_secs, 12.5);
         assert_eq!(engine.state().volume, 100.0);
+    }
+
+    #[test]
+    fn mock_engine_load_paused_restores_position_without_playing() {
+        let mut engine = MockEngine::new(65.0);
+        engine.load_paused(4, "mock://track", 180.0, 42.5);
+        let state = engine.state();
+        assert_eq!(state.current_index, Some(4));
+        assert_eq!(state.position_secs, 42.5);
+        assert_eq!(state.duration_secs, 180.0);
+        assert!(!state.playing);
+        assert!(!engine.tick(3.0), "恢复为暂停时不应自动推进进度");
+        assert_eq!(engine.state().position_secs, 42.5);
+
+        engine.load_paused(4, "mock://track", 180.0, 999.0);
+        assert_eq!(engine.state().position_secs, 180.0, "超出时长应夹到曲尾");
     }
 
     #[test]

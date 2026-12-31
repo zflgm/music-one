@@ -15,6 +15,8 @@ pub const NEXT: &[u8] = include_bytes!("../../assets/icons/next.svg");
 pub const PLAY: &[u8] = include_bytes!("../../assets/icons/play.svg");
 pub const PAUSE: &[u8] = include_bytes!("../../assets/icons/pause.svg");
 pub const VOLUME: &[u8] = include_bytes!("../../assets/icons/volume.svg");
+pub const SHUFFLE: &[u8] = include_bytes!("../../assets/icons/shuffle.svg");
+pub const REPEAT: &[u8] = include_bytes!("../../assets/icons/repeat.svg");
 #[allow(dead_code)]
 pub const FOLDER: &[u8] = include_bytes!("../../assets/icons/folder.svg");
 

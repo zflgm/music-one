@@ -15,6 +15,41 @@ use super::{DetailView, MusicApp, NavView};
 
 const TRACK_ROW_HEIGHT: f32 = 44.0;
 
+// ---------- 队列行内操作按钮 ----------
+
+fn queue_action_button(
+    id: (&'static str, usize),
+    glyph: &'static str,
+    enabled: bool,
+) -> Stateful<Div> {
+    let color = if enabled {
+        theme::TEXT_SECONDARY()
+    } else {
+        theme::BORDER()
+    };
+    div()
+        .id(id)
+        .w(px(24.))
+        .h(px(24.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(14.))
+        .text_color(rgb(color))
+        .cursor_pointer()
+        .hover(move |style| {
+            style
+                .bg(rgb(theme::SURFACE_2()))
+                .text_color(rgb(if enabled {
+                    theme::TEXT()
+                } else {
+                    theme::BORDER()
+                }))
+        })
+        .child(glyph)
+}
+
 impl MusicApp {
     // ---------- 通用组件 ----------
 
@@ -802,6 +837,83 @@ impl MusicApp {
             );
         }
         let current_position = self.queue.position();
+        let repeat = self.queue.repeat_mode();
+        let shuffle = self.queue.shuffle();
+
+        // 顶部信息条：队列统计 + 循环/随机状态 + 清空（二次确认）。
+        let mut right = div().flex().items_center().gap(px(8.));
+        if self.queue_clear_confirm {
+            right = right
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme::DANGER()))
+                        .child("确定清空整个队列？"),
+                )
+                .child(
+                    div()
+                        .id("queue-clear-confirm")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme::DANGER()))
+                        .text_size(px(11.))
+                        .text_color(rgb(0xFFFFFF))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.88))
+                        .child("确认清空")
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.confirm_clear_queue(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("queue-clear-cancel")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme::SURFACE_2()))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_SECONDARY()))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::ROW_HOVER())))
+                        .child("取消")
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.cancel_clear_queue(cx);
+                        })),
+                );
+        } else {
+            right = right
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme::TEXT_MUTED()))
+                        .child(match current_position {
+                            Some(position) => format!("正在播放第 {} 首", position + 1),
+                            None => "尚未开始播放".to_string(),
+                        }),
+                )
+                .child(
+                    div()
+                        .id("queue-clear")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_SECONDARY()))
+                        .cursor_pointer()
+                        .hover(|style| {
+                            style
+                                .bg(rgb(theme::SURFACE_2()))
+                                .text_color(rgb(theme::DANGER()))
+                        })
+                        .child("清空队列")
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.request_clear_queue(cx);
+                        })),
+                );
+        }
+
         let header = div()
             .h(px(36.))
             .flex_none()
@@ -813,11 +925,206 @@ impl MusicApp {
             .border_color(rgb(theme::BORDER()))
             .text_size(px(11.5))
             .text_color(rgb(theme::TEXT_MUTED()))
-            .child(format!("队列共 {} 首", items.len()))
-            .child(match current_position {
-                Some(position) => format!("正在播放第 {} 首", position + 1),
-                None => "尚未开始播放".to_string(),
-            });
+            .child(format!(
+                "队列共 {} 首 · {} · {}",
+                items.len(),
+                repeat.label(),
+                if shuffle { "随机开启" } else { "随机关闭" }
+            ))
+            .child(right);
+
+        let columns = div()
+            .h(px(34.))
+            .flex_none()
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER()))
+            .text_size(px(11.5))
+            .text_color(rgb(theme::TEXT_MUTED()))
+            .child(div().w(px(28.)).child("#"))
+            .child(div().flex_1().child("歌曲"))
+            .child(div().w(px(150.)).child("艺术家"))
+            .child(div().w(px(190.)).child("专辑"))
+            .child(div().w(px(44.)).flex().justify_end().child("时长"))
+            .child(div().w(px(84.)).flex().justify_end().child("操作"));
+
+        let count = items.len();
+        let queue_items = Arc::new(items);
+        let list = uniform_list(
+            "queue-track-list",
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let entity = cx.entity();
+                let current = this.queue.position();
+                let mut rows = Vec::with_capacity(range.len());
+                for local_index in range {
+                    let global_index = queue_items[local_index];
+                    let Some(track) = this.tracks.get(global_index) else {
+                        continue;
+                    };
+                    let is_current = current == Some(local_index);
+                    let can_move_up = local_index > 0;
+                    let can_move_down = local_index + 1 < count;
+
+                    let row_entity = entity.clone();
+                    let up_entity = entity.clone();
+                    let down_entity = entity.clone();
+                    let remove_entity = entity.clone();
+
+                    let up_button = queue_action_button(
+                        ("queue-up", local_index),
+                        "↑",
+                        can_move_up,
+                    )
+                    .on_click(move |_event, _window, cx| {
+                        up_entity.update(cx, |this, cx| {
+                            this.move_queue_item(local_index, -1, cx);
+                        });
+                        cx.stop_propagation();
+                    });
+                    let down_button = queue_action_button(
+                        ("queue-down", local_index),
+                        "↓",
+                        can_move_down,
+                    )
+                    .on_click(move |_event, _window, cx| {
+                        down_entity.update(cx, |this, cx| {
+                            this.move_queue_item(local_index, 1, cx);
+                        });
+                        cx.stop_propagation();
+                    });
+                    let remove_button = queue_action_button(
+                        ("queue-remove", local_index),
+                        "×",
+                        true,
+                    )
+                    .on_click(move |_event, _window, cx| {
+                        remove_entity.update(cx, |this, cx| {
+                            this.remove_queue_item(local_index, cx);
+                        });
+                        cx.stop_propagation();
+                    });
+
+                    rows.push(
+                        div()
+                            .id(("queue-row", local_index))
+                            .w_full()
+                            .h(px(TRACK_ROW_HEIGHT))
+                            .px(px(12.))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .cursor_pointer()
+                            .bg(rgb(if is_current {
+                                theme::ROW_ACTIVE()
+                            } else {
+                                theme::BG()
+                            }))
+                            .hover(move |style| {
+                                style.bg(rgb(if is_current {
+                                    theme::ROW_ACTIVE()
+                                } else {
+                                    theme::ROW_HOVER()
+                                }))
+                            })
+                            .on_click(move |_event, _window, cx| {
+                                row_entity.update(cx, |this, cx| {
+                                    this.play_queue_position(local_index, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .w(px(28.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_MUTED()))
+                                    .child(if is_current {
+                                        icons::icon(icons::SONGS, 14.0, theme::ACCENT_SOFT())
+                                            .into_any_element()
+                                    } else {
+                                        div().child(format!("{:02}", local_index + 1)).into_any_element()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(this.cover_thumbnail(
+                                        track.cover_art_id.as_deref(),
+                                        28.0,
+                                        icons::ALBUM,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(13.5))
+                                            .text_color(rgb(if is_current {
+                                                theme::ACCENT_SOFT()
+                                            } else {
+                                                theme::TEXT()
+                                            }))
+                                            .child(track.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(150.))
+                                    .flex_none()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(theme::TEXT_SECONDARY()))
+                                    .child(track.artist.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(190.))
+                                    .flex_none()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(theme::TEXT_MUTED()))
+                                    .child(track.album.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(44.))
+                                    .flex_none()
+                                    .flex()
+                                    .justify_end()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme::TEXT_MUTED()))
+                                    .child(track.duration_text()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(84.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(4.))
+                                    .child(up_button)
+                                    .child(down_button)
+                                    .child(remove_button),
+                            ),
+                    );
+                }
+                rows
+            }),
+        )
+        .flex_1()
+        .min_h(px(0.));
+
         div()
             .flex()
             .flex_col()
@@ -826,8 +1133,8 @@ impl MusicApp {
             .px(px(12.))
             .pt(px(10.))
             .child(header)
-            .child(Self::track_header())
-            .child(self.render_track_list("queue-track-list", items, cx))
+            .child(columns)
+            .child(list)
             .into_any_element()
     }
 

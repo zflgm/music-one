@@ -45,6 +45,8 @@ enum EngineCommand {
     Load {
         load_id: u64,
         uri: String,
+        start_secs: f64,
+        paused: bool,
     },
     Stop,
     SetPaused(bool),
@@ -121,10 +123,15 @@ impl MpvEngine {
     fn send(&self, command: EngineCommand) {
         let _ = self.cmd_tx.send(command);
     }
-}
 
-impl PlaybackEngine for MpvEngine {
-    fn load(&mut self, index: usize, uri: &str, duration_secs: f64) {
+    fn load_impl(
+        &mut self,
+        index: usize,
+        uri: &str,
+        duration_secs: f64,
+        start_secs: f64,
+        paused: bool,
+    ) {
         self.load_id = self.load_id.wrapping_add(1);
         let load_id = self.load_id;
         {
@@ -133,15 +140,33 @@ impl PlaybackEngine for MpvEngine {
             self.seen_error_seq = shared.error_seq;
         }
         self.ignore_eof_until = Instant::now() + EOF_IGNORE_AFTER_LOAD;
+        let duration = duration_secs.max(0.0);
+        let start = if start_secs.is_finite() {
+            start_secs.clamp(0.0, duration.max(0.0))
+        } else {
+            0.0
+        };
         self.state.current_index = Some(index);
-        self.state.position_secs = 0.0;
-        self.state.duration_secs = duration_secs.max(0.0);
-        self.state.playing = true;
+        self.state.position_secs = start;
+        self.state.duration_secs = duration;
+        self.state.playing = !paused;
         self.state.error = None;
         self.send(EngineCommand::Load {
             load_id,
             uri: uri.to_string(),
+            start_secs: start,
+            paused,
         });
+    }
+}
+
+impl PlaybackEngine for MpvEngine {
+    fn load(&mut self, index: usize, uri: &str, duration_secs: f64) {
+        self.load_impl(index, uri, duration_secs, 0.0, false);
+    }
+
+    fn load_paused(&mut self, index: usize, uri: &str, duration_secs: f64, position_secs: f64) {
+        self.load_impl(index, uri, duration_secs, position_secs, true);
     }
 
     fn stop(&mut self) {
@@ -367,22 +392,42 @@ fn run_player_thread(
 /// 返回 false 表示播放线程应当退出。
 fn apply_command(mpv: &Mpv, shared: &Arc<Mutex<EngineShared>>, command: EngineCommand) -> bool {
     match command {
-        EngineCommand::Load { load_id, uri } => {
+        EngineCommand::Load {
+            load_id,
+            uri,
+            start_secs,
+            paused,
+        } => {
             {
                 let mut state = lock_shared(shared);
-                state.position_secs = 0.0;
+                state.position_secs = start_secs;
                 state.duration_secs = 0.0;
-                state.paused = false;
+                state.paused = paused;
                 state.idle_active = false;
                 state.eof_reached = false;
                 state.error = None;
                 state.load_ack_id = load_id;
             }
+            // `start` 是 mpv 的选项属性：恢复上次进度时在 loadfile 前设置，普通切歌时重置为 none。
+            if start_secs > 0.0 {
+                // mpv 的 start 是 time 选项，传字符串形式的秒数（传 f64 会被 mpv 以 INVALID_PARAMETER 拒绝）。
+                let start_value = format!("{start_secs:.3}");
+                if let Err(error) = mpv.set_property("start", start_value.as_str()) {
+                    record_error(shared, format!("设置恢复进度失败：{error}"));
+                    return true;
+                }
+            } else {
+                let _ = mpv.set_property("start", "none");
+            }
+            if let Err(error) = mpv.set_property("pause", paused) {
+                record_error(shared, format!("设置暂停状态失败：{error}"));
+                return true;
+            }
             if let Err(error) = mpv.command("loadfile", &[uri.as_str(), "replace"]) {
                 record_error(shared, format!("无法加载音频：{error}"));
-            } else if let Err(error) = mpv.set_property("pause", false) {
-                // 暂停状态下切歌时 mpv 会沿用 pause 属性，这里显式恢复播放。
-                record_error(shared, format!("开始播放失败：{error}"));
+            } else if let Err(error) = mpv.set_property("pause", paused) {
+                // 暂停状态下切歌时 mpv 会沿用 pause 属性，这里显式写回目标状态。
+                record_error(shared, format!("设置播放状态失败：{error}"));
             }
         }
         EngineCommand::Stop => {

@@ -477,6 +477,7 @@ impl MusicApp {
         let connection_card = self.render_connection_card(cx);
         let app_card = settings_card("外观与播放")
             .child(self.render_theme_row(cx))
+            .child(self.render_show_random_all_row(cx))
             .child(setting_row("默认音量", format!("{:.0}%", self.config.volume)))
             .child(setting_row("界面框架", "GPUI 0.3.0"))
             .child(setting_row("音频内核", "libmpv（真实播放）"))
@@ -592,6 +593,87 @@ impl MusicApp {
                     .child("主题"),
             )
             .child(buttons)
+            .into_any_element()
+    }
+
+    /// 设置开关：是否在「全部歌曲」页显示「随机播放全部」按钮（默认关闭）。
+    fn render_show_random_all_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.config.show_random_all;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(24.))
+            .py(px(5.))
+            .child(
+                div()
+                    .w(px(120.))
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED()))
+                    .child("随机播放全部按钮"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(rgb(theme::TEXT_SECONDARY()))
+                            .child("开启后在「全部歌曲」页顶部显示「随机播放全部」按钮，默认关闭。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("setting-show-random-all")
+                                    .px(px(12.))
+                                    .py(px(5.))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(if enabled {
+                                        theme::ACCENT()
+                                    } else {
+                                        theme::BORDER()
+                                    }))
+                                    .bg(rgb(if enabled {
+                                        theme::ACCENT_DIM()
+                                    } else {
+                                        theme::SURFACE()
+                                    }))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(if enabled {
+                                        theme::ACCENT_SOFT()
+                                    } else {
+                                        theme::TEXT_SECONDARY()
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::ROW_HOVER())))
+                                    .child(if enabled { "已开启" } else { "已关闭" })
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        let target = !this.config.show_random_all;
+                                        this.set_show_random_all(target, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme::TEXT_MUTED()))
+                                    .child(if enabled {
+                                        "当前：显示"
+                                    } else {
+                                        "当前：隐藏（不显示该按钮）"
+                                    }),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 

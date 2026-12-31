@@ -28,6 +28,8 @@ pub struct AppConfig {
     pub window: WindowConfig,
     pub navidrome: NavidromeConfig,
     pub local_library: LocalLibraryConfig,
+    /// 是否在「全部歌曲」页显示「随机播放全部」按钮（默认关闭）。
+    pub show_random_all: bool,
 }
 
 impl Default for AppConfig {
@@ -39,6 +41,7 @@ impl Default for AppConfig {
             window: WindowConfig::default(),
             navidrome: NavidromeConfig::default(),
             local_library: LocalLibraryConfig::default(),
+            show_random_all: false,
         }
     }
 }
@@ -201,6 +204,15 @@ mod tests {
         assert_eq!(config.theme, ThemePreference::Dark);
         assert_eq!(config.volume, 65.0);
         assert_eq!(config.window.width, 1280.0);
+        assert!(!config.show_random_all);
+    }
+
+    #[test]
+    fn old_config_without_show_random_all_defaults_to_off() {
+        let old = r#"{"theme":"dark","volume":70.0,"window":{"width":1280.0,"height":820.0}}"#;
+        let config: AppConfig = serde_json::from_str(old).unwrap();
+        assert!(!config.show_random_all);
+        assert_eq!(config.volume, 70.0);
     }
 
     #[test]
