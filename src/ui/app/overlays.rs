@@ -77,6 +77,82 @@ pub(super) struct PlaylistSortDraft {
     pub exit_after_sync: bool,
 }
 
+impl PlaylistSortDraft {
+    fn new(playlist_id: String, ids: Vec<String>) -> Self {
+        Self {
+            playlist_id,
+            ids: ids.clone(),
+            confirmed_ids: ids,
+            rev: 0,
+            confirmed_rev: 0,
+            inflight_rev: None,
+            sync: PlaylistSortSyncState::Synced,
+            schedule_seq: 0,
+            retry_left: 0,
+            exit_after_sync: false,
+        }
+    }
+
+    /// 是否还有未落到服务端的排序改动（用于关窗前提示）。
+    fn has_unsynced_changes(&self) -> bool {
+        self.ids != self.confirmed_ids
+            || self.inflight_rev.is_some()
+            || self.sync != PlaylistSortSyncState::Synced
+    }
+
+    /// 记录一次本地拖动落位，返回新的防抖调度序号。
+    fn mark_changed(&mut self, ids: Vec<String>) -> u64 {
+        self.ids = ids;
+        self.rev = self.rev.wrapping_add(1);
+        self.sync = PlaylistSortSyncState::Pending;
+        self.retry_left = 1;
+        self.exit_after_sync = false;
+        self.schedule_seq = self.schedule_seq.wrapping_add(1);
+        self.schedule_seq
+    }
+
+    /// 一版保存成功：返回是否还需要继续保存本地更新的顺序。
+    fn record_save_success(&mut self, server_ids: Vec<String>, saved_rev: u64) -> bool {
+        self.confirmed_ids = server_ids;
+        self.confirmed_rev = saved_rev;
+        self.inflight_rev = None;
+        self.retry_left = 1;
+        if self.rev > saved_rev {
+            self.sync = PlaylistSortSyncState::Pending;
+            true
+        } else {
+            self.ids = self.confirmed_ids.clone();
+            self.sync = PlaylistSortSyncState::Synced;
+            false
+        }
+    }
+
+    /// 一版保存失败：返回是否还应自动重试一次。
+    fn record_save_failure(&mut self, message: String) -> bool {
+        self.inflight_rev = None;
+        if self.retry_left > 0 {
+            self.retry_left -= 1;
+            self.sync = PlaylistSortSyncState::Pending;
+            self.schedule_seq = self.schedule_seq.wrapping_add(1);
+            true
+        } else {
+            self.sync = PlaylistSortSyncState::Failed(message);
+            self.exit_after_sync = false;
+            false
+        }
+    }
+
+    /// 还原到上次已同步顺序，并返回还原后的顺序。
+    fn rollback_to_confirmed(&mut self) -> Vec<String> {
+        self.ids = self.confirmed_ids.clone();
+        self.rev = self.confirmed_rev;
+        self.sync = PlaylistSortSyncState::Synced;
+        self.exit_after_sync = false;
+        self.schedule_seq = self.schedule_seq.wrapping_add(1);
+        self.ids.clone()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum PromptPurpose {
     NewPlaylist,
@@ -130,6 +206,7 @@ pub(super) enum ChoiceStyle {
 #[derive(Debug, Clone)]
 pub(super) enum ChoiceAction {
     Close,
+    ForceQuit,
     DeletePlaylist {
         playlist_id: String,
         name: String,
@@ -220,6 +297,19 @@ pub(crate) enum PlaylistOp {
         playlist_id: String,
         manual: bool,
     },
+}
+
+impl PlaylistOp {
+    /// 会修改指定歌单内容的操作返回其歌单 ID（用于避开排序草稿的写竞态）。
+    fn sort_draft_conflict_playlist_id(&self) -> Option<&str> {
+        match self {
+            PlaylistOp::Rename { playlist_id, .. }
+            | PlaylistOp::Delete { playlist_id, .. }
+            | PlaylistOp::AddSongs { playlist_id, .. }
+            | PlaylistOp::RemoveAt { playlist_id, .. } => Some(playlist_id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -905,6 +995,9 @@ impl MusicApp {
         if self.playlist_write_busy {
             return;
         }
+        if self.block_if_playlist_sort_active(&playlist.id, cx) {
+            return;
+        }
         let mut input = SearchBox::new();
         input.set_query(playlist.name.clone());
         input.select_all();
@@ -933,6 +1026,9 @@ impl MusicApp {
             return;
         };
         if self.playlist_write_busy {
+            return;
+        }
+        if self.block_if_playlist_sort_active(&playlist.id, cx) {
             return;
         }
         self.modal = Some(ModalState::Choice(ChoiceModal {
@@ -1097,6 +1193,9 @@ impl MusicApp {
         if self.playlist_write_busy {
             return;
         }
+        if self.block_if_playlist_sort_active(&playlist.id, cx) {
+            return;
+        }
         self.modal = Some(ModalState::PickSongs(PickSongsModal {
             playlist_id: playlist.id,
             playlist_name: playlist.name,
@@ -1221,6 +1320,12 @@ impl MusicApp {
         if self.playlist_write_busy {
             return;
         }
+        if let PlaylistOp::Rename { playlist_id, .. } = &op {
+            let playlist_id = playlist_id.clone();
+            if self.block_if_playlist_sort_active(&playlist_id, cx) {
+                return;
+            }
+        }
         if let Some(ModalState::Prompt(prompt)) = self.modal.as_mut() {
             prompt.busy = true;
             prompt.error = None;
@@ -1238,6 +1343,15 @@ impl MusicApp {
         match choice.action {
             ChoiceAction::Close => {
                 self.close_modal(window, cx);
+            }
+            ChoiceAction::ForceQuit => {
+                self.modal = None;
+                self.modal_input_focused = false;
+                self.playlist_sort_draft = None;
+                self.playlist_drag = None;
+                log::info("用户确认放弃未同步的歌单排序并退出");
+                self.save_queue();
+                cx.quit();
             }
             ChoiceAction::DeletePlaylist { playlist_id, name } => {
                 if self.playlist_write_busy {
@@ -1322,6 +1436,9 @@ impl MusicApp {
         if self.playlist_write_busy {
             return;
         }
+        if self.block_if_playlist_sort_active(playlist_id, cx) {
+            return;
+        }
         let Some(playlist) = self
             .playlists
             .iter()
@@ -1388,6 +1505,9 @@ impl MusicApp {
         }
         let playlist_id = modal.playlist_id.clone();
         let selected = modal.selected.clone();
+        if self.block_if_playlist_sort_active(&playlist_id, cx) {
+            return;
+        }
         let Some(playlist) = self
             .playlists
             .iter()
@@ -1471,6 +1591,11 @@ impl MusicApp {
     // ---------- 歌单写操作与后台任务 ----------
 
     pub(super) fn spawn_playlist_op(&mut self, op: PlaylistOp, cx: &mut Context<Self>) -> bool {
+        if let Some(playlist_id) = op.sort_draft_conflict_playlist_id().map(str::to_string) {
+            if self.block_if_playlist_sort_active(&playlist_id, cx) {
+                return false;
+            }
+        }
         let Some((server_url, username, password)) = self.navidrome_credentials() else {
             self.show_toast(
                 NoticeKind::Error,
@@ -1561,6 +1686,9 @@ impl MusicApp {
         if self.playlist_write_busy {
             return;
         }
+        if self.block_if_playlist_sort_active(&playlist_id, cx) {
+            return;
+        }
         let Some(playlist) = self
             .playlists
             .iter()
@@ -1597,6 +1725,69 @@ impl MusicApp {
             && matches!(&self.detail, Some(DetailView::Playlist(id)) if id == playlist_id)
     }
 
+    pub(super) fn has_active_sort_draft_for(&self, playlist_id: &str) -> bool {
+        self.playlist_sort_draft
+            .as_ref()
+            .is_some_and(|draft| draft.playlist_id == playlist_id)
+    }
+
+    /// 排序草稿仍在同步/重试时，阻止对同一歌单做其它写操作，避免旧快照覆盖新改动。
+    fn block_if_playlist_sort_active(&mut self, playlist_id: &str, cx: &mut Context<Self>) -> bool {
+        if self.has_active_sort_draft_for(playlist_id) {
+            self.show_toast(
+                NoticeKind::Info,
+                "该歌单正在同步排序，请稍候再操作",
+                cx,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// 存在尚未同步的排序改动时，返回对应歌单名称；否则返回 None。
+    pub(super) fn unsynced_sort_playlist_name(&self) -> Option<String> {
+        let draft = self.playlist_sort_draft.as_ref()?;
+        if !draft.has_unsynced_changes() {
+            return None;
+        }
+        Some(
+            self.playlists
+                .iter()
+                .find(|playlist| playlist.id == draft.playlist_id)
+                .map(|playlist| playlist.name.clone())
+                .unwrap_or_else(|| "当前歌单".into()),
+        )
+    }
+
+    /// 关闭窗口/退出时检测到未同步排序，弹确认框避免静默丢失。
+    pub(super) fn open_unsynced_sort_close_confirm(
+        &mut self,
+        playlist_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal = Some(ModalState::Choice(ChoiceModal {
+            title: "排序尚未同步".into(),
+            message: format!(
+                "歌单《{playlist_name}》的排序还没有同步到服务器。现在退出将放弃本次排序修改。"
+            ),
+            choices: vec![
+                ChoiceItem {
+                    label: "返回".into(),
+                    style: ChoiceStyle::Secondary,
+                    action: ChoiceAction::Close,
+                },
+                ChoiceItem {
+                    label: "放弃修改并退出".into(),
+                    style: ChoiceStyle::Danger,
+                    action: ChoiceAction::ForceQuit,
+                },
+            ],
+            busy: false,
+        }));
+        self.modal_input_focused = false;
+        cx.notify();
+    }
+
     pub(super) fn enter_playlist_sort_mode(&mut self, playlist_id: &str, cx: &mut Context<Self>) {
         if self.playlist_write_busy {
             return;
@@ -1619,19 +1810,7 @@ impl MusicApp {
             self.show_toast(NoticeKind::Info, "歌单至少要有 2 首歌才能排序", cx);
             return;
         }
-        let confirmed_ids = playlist.track_ids;
-        self.playlist_sort_draft = Some(PlaylistSortDraft {
-            playlist_id: playlist.id,
-            ids: confirmed_ids.clone(),
-            confirmed_ids,
-            rev: 0,
-            confirmed_rev: 0,
-            inflight_rev: None,
-            sync: PlaylistSortSyncState::Synced,
-            schedule_seq: 0,
-            retry_left: 0,
-            exit_after_sync: false,
-        });
+        self.playlist_sort_draft = Some(PlaylistSortDraft::new(playlist.id, playlist.track_ids));
         self.playlist_drag = None;
         self.context_menu = None;
         log::info("进入歌单排序编辑态");
@@ -1644,12 +1823,9 @@ impl MusicApp {
             let Some(draft) = self.playlist_sort_draft.as_mut() else {
                 return;
             };
-            draft.rev = draft.rev.wrapping_add(1);
-            draft.sync = PlaylistSortSyncState::Pending;
-            draft.retry_left = 1;
-            draft.exit_after_sync = false;
-            draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
-            Some((draft.playlist_id.clone(), draft.ids.clone(), draft.schedule_seq))
+            let ids = draft.ids.clone();
+            let seq = draft.mark_changed(ids);
+            Some((draft.playlist_id.clone(), draft.ids.clone(), seq))
         }) else {
             return;
         };
@@ -1777,12 +1953,8 @@ impl MusicApp {
             if draft.inflight_rev.is_some() {
                 return;
             }
-            draft.ids = draft.confirmed_ids.clone();
-            draft.rev = draft.confirmed_rev;
-            draft.sync = PlaylistSortSyncState::Synced;
-            draft.exit_after_sync = false;
-            draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
-            Some((draft.playlist_id.clone(), draft.ids.clone()))
+            let ids = draft.rollback_to_confirmed();
+            Some((draft.playlist_id.clone(), ids))
         }) else {
             return;
         };
@@ -1909,28 +2081,18 @@ impl MusicApp {
                     log::info(format!("歌单排序已自动同步：《{}》", playlist_name));
                     return;
                 }
-                let needs_more = {
-                    let draft = self.playlist_sort_draft.as_mut().unwrap();
-                    draft.confirmed_ids = server_ids;
-                    draft.confirmed_rev = rev;
-                    draft.inflight_rev = None;
-                    draft.retry_left = 1;
-                    draft.rev > rev
-                };
+                let needs_more = self
+                    .playlist_sort_draft
+                    .as_mut()
+                    .map(|draft| draft.record_save_success(server_ids, rev))
+                    .unwrap_or(false);
                 if needs_more {
-                    if let Some(draft) = self.playlist_sort_draft.as_mut() {
-                        draft.sync = PlaylistSortSyncState::Pending;
-                    }
                     log::info(format!(
                         "歌单排序已同步一版，继续保存最新顺序：《{}》",
                         playlist_name
                     ));
                     self.start_playlist_sort_save(cx);
                 } else {
-                    if let Some(draft) = self.playlist_sort_draft.as_mut() {
-                        draft.ids = draft.confirmed_ids.clone();
-                        draft.sync = PlaylistSortSyncState::Synced;
-                    }
                     log::info(format!("歌单排序已自动同步：《{}》", playlist_name));
                     self.maybe_finish_playlist_sort_after_sync(cx);
                 }
@@ -1964,20 +2126,11 @@ impl MusicApp {
             return;
         }
         let is_current = self.is_playlist_detail_open(&playlist_id);
-        let retry = {
-            let draft = self.playlist_sort_draft.as_mut().unwrap();
-            draft.inflight_rev = None;
-            if draft.retry_left > 0 {
-                draft.retry_left -= 1;
-                draft.sync = PlaylistSortSyncState::Pending;
-                draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
-                true
-            } else {
-                draft.sync = PlaylistSortSyncState::Failed(message.clone());
-                draft.exit_after_sync = false;
-                false
-            }
-        };
+        let retry = self
+            .playlist_sort_draft
+            .as_mut()
+            .map(|draft| draft.record_save_failure(message.clone()))
+            .unwrap_or(false);
         if retry {
             let seq = self
                 .playlist_sort_draft
@@ -3432,5 +3585,118 @@ impl MusicApp {
             );
         card = card.child(body_top).child(list).child(footer);
         self.modal_backdrop(card.into_any_element(), !modal.busy, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(ids: &[&str]) -> PlaylistSortDraft {
+        PlaylistSortDraft::new(
+            "pl-1".into(),
+            ids.iter().map(|id| (*id).to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn new_draft_is_synced_and_has_no_unsynced_changes() {
+        let draft = draft(&["a", "b"]);
+        assert_eq!(draft.sync, PlaylistSortSyncState::Synced);
+        assert!(!draft.has_unsynced_changes());
+        assert_eq!(draft.rev, 0);
+        assert_eq!(draft.confirmed_rev, 0);
+    }
+
+    #[test]
+    fn mark_changed_resets_retry_and_marks_pending() {
+        let mut draft = draft(&["a", "b"]);
+        let seq1 = draft.mark_changed(vec!["b".into(), "a".into()]);
+        assert_eq!(seq1, 1);
+        assert_eq!(draft.rev, 1);
+        assert_eq!(draft.sync, PlaylistSortSyncState::Pending);
+        assert_eq!(draft.retry_left, 1);
+        assert!(!draft.exit_after_sync);
+        assert!(draft.has_unsynced_changes());
+
+        let seq2 = draft.mark_changed(vec!["a".into(), "b".into()]);
+        assert_eq!(seq2, 2);
+        assert_eq!(draft.rev, 2);
+    }
+
+    #[test]
+    fn save_success_for_latest_rev_syncs_and_accepts_server_order() {
+        let mut draft = draft(&["a", "b"]);
+        draft.mark_changed(vec!["b".into(), "a".into()]);
+        let needs_more = draft.record_save_success(vec!["b".into(), "a".into()], 1);
+        assert!(!needs_more);
+        assert_eq!(draft.sync, PlaylistSortSyncState::Synced);
+        assert_eq!(draft.inflight_rev, None);
+        assert_eq!(draft.confirmed_ids, vec!["b".to_string(), "a".to_string()]);
+        assert_eq!(draft.ids, draft.confirmed_ids);
+        assert!(!draft.has_unsynced_changes());
+    }
+
+    #[test]
+    fn save_success_with_newer_local_rev_keeps_optimistic_order_and_needs_more() {
+        let mut draft = draft(&["a", "b"]);
+        draft.mark_changed(vec!["b".into(), "a".into()]);
+        draft.mark_changed(vec!["a".into(), "b".into()]);
+        let needs_more = draft.record_save_success(vec!["b".into(), "a".into()], 1);
+        assert!(needs_more);
+        assert_eq!(draft.sync, PlaylistSortSyncState::Pending);
+        assert_eq!(draft.inflight_rev, None);
+        assert_eq!(draft.confirmed_ids, vec!["b".to_string(), "a".to_string()]);
+        assert_eq!(draft.ids, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(draft.confirmed_rev, 1);
+        assert_eq!(draft.retry_left, 1);
+    }
+
+    #[test]
+    fn save_failure_retries_once_then_enters_failed_state() {
+        let mut draft = draft(&["a", "b"]);
+        draft.mark_changed(vec!["b".into(), "a".into()]);
+        draft.exit_after_sync = true;
+        let seq_before = draft.schedule_seq;
+
+        assert!(draft.record_save_failure("timeout".into()));
+        assert_eq!(draft.sync, PlaylistSortSyncState::Pending);
+        assert_eq!(draft.retry_left, 0);
+        assert_eq!(draft.schedule_seq, seq_before + 1);
+
+        assert!(!draft.record_save_failure("timeout".into()));
+        assert_eq!(
+            draft.sync,
+            PlaylistSortSyncState::Failed("timeout".into())
+        );
+        assert!(!draft.exit_after_sync);
+        assert!(draft.has_unsynced_changes());
+    }
+
+    #[test]
+    fn rollback_restores_confirmed_order_and_clears_unsynced_state() {
+        let mut draft = draft(&["a", "b", "c"]);
+        draft.mark_changed(vec!["c".into(), "b".into(), "a".into()]);
+        draft.confirmed_ids = vec!["b".into(), "a".into(), "c".into()];
+        draft.confirmed_rev = 2;
+        draft.exit_after_sync = true;
+        draft.retry_left = 0;
+        let seq_before = draft.schedule_seq;
+
+        let ids = draft.rollback_to_confirmed();
+        assert_eq!(ids, vec!["b".to_string(), "a".to_string(), "c".to_string()]);
+        assert_eq!(draft.ids, draft.confirmed_ids);
+        assert_eq!(draft.rev, 2);
+        assert_eq!(draft.sync, PlaylistSortSyncState::Synced);
+        assert!(!draft.exit_after_sync);
+        assert!(!draft.has_unsynced_changes());
+        assert_eq!(draft.schedule_seq, seq_before + 1);
+    }
+
+    #[test]
+    fn inflight_rev_counts_as_unsynced_even_when_ids_match() {
+        let mut draft = draft(&["a", "b"]);
+        draft.inflight_rev = Some(1);
+        assert!(draft.has_unsynced_changes());
     }
 }

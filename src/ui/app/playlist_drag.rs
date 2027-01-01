@@ -24,6 +24,7 @@ const AUTOSCROLL_MAX_STEP: f32 = 9.0;
 #[derive(Debug, Clone)]
 pub(super) struct PlaylistDragUi {
     pub(super) playlist_id: String,
+    pub(super) drag_id: u64,
     pub(super) moved: bool,
     pub(super) current_index: usize,
     title: String,
@@ -102,8 +103,11 @@ impl MusicApp {
         let row_top = list_top + scroll_offset + local_index as f32 * TRACK_ROW_HEIGHT;
         let grab_offset_y = (pointer_y - row_top).clamp(0.0, TRACK_ROW_HEIGHT - 1.0);
 
+        self.next_playlist_drag_id = self.next_playlist_drag_id.wrapping_add(1);
+        let drag_id = self.next_playlist_drag_id;
         self.playlist_drag = Some(PlaylistDragUi {
             playlist_id: draft.playlist_id.clone(),
+            drag_id,
             moved: false,
             current_index: local_index,
             title,
@@ -119,7 +123,7 @@ impl MusicApp {
             pointer_y,
             original_ids: draft.ids.clone(),
         });
-        self.spawn_playlist_drag_scroll_loop(cx);
+        self.spawn_playlist_drag_scroll_loop(drag_id, cx);
         cx.notify();
     }
 
@@ -186,7 +190,7 @@ impl MusicApp {
         cx.notify();
     }
 
-    fn spawn_playlist_drag_scroll_loop(&mut self, cx: &mut Context<Self>) {
+    fn spawn_playlist_drag_scroll_loop(&mut self, drag_id: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -194,7 +198,11 @@ impl MusicApp {
                     .await;
                 let keep = this
                     .update(cx, |app, cx| {
-                        if app.playlist_drag.is_none() {
+                        if !app
+                            .playlist_drag
+                            .as_ref()
+                            .is_some_and(|drag| drag.drag_id == drag_id)
+                        {
                             return false;
                         }
                         app.playlist_drag_autoscroll_tick(cx);

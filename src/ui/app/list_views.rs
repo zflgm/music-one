@@ -90,6 +90,41 @@ fn toolbar_button(id: &'static str, label: String, enabled: bool) -> Stateful<Di
         .child(label)
 }
 
+fn playlist_remove_button(
+    entity: gpui::Entity<MusicApp>,
+    playlist_id: String,
+    position: usize,
+    track_title: String,
+    local_index: usize,
+) -> Stateful<Div> {
+    div()
+        .id(("playlist-remove", local_index))
+        .w(px(26.))
+        .h(px(26.))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(14.))
+        .text_color(rgb(theme::TEXT_MUTED()))
+        .hover(|style| {
+            style
+                .bg(rgb(theme::SURFACE_2()))
+                .text_color(rgb(theme::DANGER()))
+        })
+        .child("×")
+        .on_click(move |_event, _window, cx| {
+            let playlist_id = playlist_id.clone();
+            let title = track_title.clone();
+            entity.update(cx, |this, cx| {
+                this.request_remove_playlist_track(playlist_id, position, title, cx);
+            });
+            cx.stop_propagation();
+        })
+}
+
 impl MusicApp {
     // ---------- 通用组件 ----------
 
@@ -121,21 +156,24 @@ impl MusicApp {
         indices: Vec<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_track_list_with_playlist(id, indices, None, cx)
+        let entries = indices.into_iter().map(Some).collect();
+        self.render_track_list_with_playlist(id, entries, None, cx)
     }
 
-    /// 额外携带歌单上下文（歌单 ID + 每行在服务端歌单中的位置下标），用于歌单详情。
+    /// 渲染歌曲列表；`entries` 与显示行一一对应，`None` 表示歌单里存在但当前曲库未缓存的曲目。
     fn render_track_list_with_playlist(
         &self,
         id: &'static str,
-        indices: Vec<usize>,
-        playlist_ctx: Option<(String, Vec<usize>)>,
+        entries: Vec<Option<usize>>,
+        playlist_id: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let count = indices.len();
-        let indices = Arc::new(indices);
-        let is_playlist_detail = playlist_ctx.is_some();
-        let playlist_ctx = playlist_ctx.map(Arc::new);
+        let count = entries.len();
+        let entries = Arc::new(entries);
+        let playable_indices: Arc<Vec<usize>> =
+            Arc::new(entries.iter().filter_map(|entry| *entry).collect());
+        let is_playlist_detail = playlist_id.is_some();
+        let playlist_id = playlist_id.map(Arc::new);
         let list = uniform_list(
             id,
             count,
@@ -144,26 +182,92 @@ impl MusicApp {
                 let current = this.engine.state().current_index;
                 let mut rows = Vec::with_capacity(range.len());
                 for local_index in range {
-                    let global_index = indices[local_index];
+                    let Some(global_index) = entries[local_index] else {
+                        let mut row = div()
+                            .id(("track-row-missing", local_index))
+                            .w_full()
+                            .h(px(TRACK_ROW_HEIGHT))
+                            .px(px(12.))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .bg(rgb(theme::BG()))
+                            .child(
+                                div()
+                                    .w(px(28.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(theme::TEXT_MUTED()))
+                                            .child(format!("{:02}", local_index + 1)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.))
+                                    .child(
+                                        div()
+                                            .size(px(26.))
+                                            .flex_none()
+                                            .rounded_lg()
+                                            .bg(rgb(theme::COVER_BG()))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icons::icon(
+                                                icons::SONGS,
+                                                13.0,
+                                                theme::TEXT_MUTED(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(13.5))
+                                            .text_color(rgb(theme::TEXT_MUTED()))
+                                            .child("（曲库中未找到）"),
+                                    ),
+                            )
+                            .child(div().w(px(150.)).flex_none())
+                            .child(div().w(px(190.)).flex_none())
+                            .child(div().w(px(44.)).flex_none())
+                            .child(div().w(px(26.)).h(px(26.)).flex_none());
+                        if let Some(pid) = playlist_id.as_ref() {
+                            row = row.child(playlist_remove_button(
+                                entity.clone(),
+                                (**pid).clone(),
+                                local_index,
+                                "（曲库中未找到）".into(),
+                                local_index,
+                            ));
+                        }
+                        rows.push(row.into_any_element());
+                        continue;
+                    };
                     let Some(track) = this.tracks.get(global_index) else {
                         continue;
                     };
                     let is_current = current == Some(global_index);
                     let is_favorite = this.favorites.contains(&track.id);
                     let row_entity = entity.clone();
-                    let indices_for_click = indices.clone();
-                    let indices_for_menu = indices.clone();
+                    let indices_for_click = playable_indices.clone();
+                    let indices_for_menu = playable_indices.clone();
                     let heart_entity = entity.clone();
                     let menu_entity = entity.clone();
                     let remove_entity = entity.clone();
-                    let playlist_remove: Option<(String, usize)> = playlist_ctx.as_ref().map(|ctx| {
-                        let position = ctx
-                            .1
-                            .get(local_index)
-                            .copied()
-                            .unwrap_or(local_index);
-                        (ctx.0.clone(), position)
-                    });
+                    let playlist_remove: Option<(String, usize)> = playlist_id
+                        .as_ref()
+                        .map(|pid| ((**pid).clone(), local_index));
                     let playlist_remove_for_menu = playlist_remove.clone();
                     let track_title_for_remove = track.title.clone();
 
@@ -324,41 +428,15 @@ impl MusicApp {
                                 )),
                         );
                     if let Some((playlist_id, position)) = playlist_remove {
-                        row = row.child(
-                            div()
-                                .id(("playlist-remove", local_index))
-                                .w(px(26.))
-                                .h(px(26.))
-                                .flex_none()
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_size(px(14.))
-                                .text_color(rgb(theme::TEXT_MUTED()))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(theme::SURFACE_2()))
-                                        .text_color(rgb(theme::DANGER()))
-                                })
-                                .child("×")
-                                .on_click(move |_event, _window, cx| {
-                                    let playlist_id = playlist_id.clone();
-                                    let title = track_title_for_remove.clone();
-                                    remove_entity.update(cx, |this, cx| {
-                                        this.request_remove_playlist_track(
-                                            playlist_id,
-                                            position,
-                                            title,
-                                            cx,
-                                        );
-                                    });
-                                    cx.stop_propagation();
-                                }),
-                        );
+                        row = row.child(playlist_remove_button(
+                            remove_entity,
+                            playlist_id,
+                            position,
+                            track_title_for_remove,
+                            local_index,
+                        ));
                     }
-                    rows.push(row);
+                    rows.push(row.into_any_element());
                 }
                 rows
             }),
@@ -1063,7 +1141,7 @@ impl MusicApp {
                         .child(div().flex_1().child(Self::playlist_sort_header()))
                         .child(
                             div()
-                                .w(px(38.))
+                                .w(px(76.))
                                 .flex_none()
                                 .flex()
                                 .justify_center()
@@ -1088,21 +1166,19 @@ impl MusicApp {
             .enumerate()
             .map(|(index, track)| (track.id.as_str(), index))
             .collect();
-        let mut indices = Vec::new();
-        let mut positions = Vec::new();
-        for (position, track_id) in playlist.track_ids.iter().enumerate() {
-            if let Some(&index) = lookup.get(track_id.as_str()) {
-                indices.push(index);
-                positions.push(position);
-            }
-        }
-        let content = if indices.is_empty() {
-            let text = if playlist.track_ids.is_empty() {
-                "歌单里还没有歌曲，点右上角「添加歌曲」，或在歌曲列表右键「加入歌单…」。"
-            } else {
-                "歌单里的歌曲暂未在当前曲库缓存中找到，点右上角「刷新」或到设置页同步曲库。"
-            };
-            self.render_empty_state(icons::PLAYLIST, "歌单里没有可播放的歌曲", text)
+        // 与排序编辑态使用同一套“每首歌一行”的展示口径：曲库未缓存的歌单曲目也保留占位行，
+        // 方便用户看到歌单真实曲目数并移除，不会因为缓存缺失而在两种模式间跳行。
+        let entries: Vec<Option<usize>> = playlist
+            .track_ids
+            .iter()
+            .map(|track_id| lookup.get(track_id.as_str()).copied())
+            .collect();
+        let content = if playlist.track_ids.is_empty() {
+            self.render_empty_state(
+                icons::PLAYLIST,
+                "歌单里还没有歌曲",
+                "点右上角「添加歌曲」，或在歌曲列表右键「加入歌单…」。",
+            )
         } else {
             div()
                 .flex()
@@ -1128,8 +1204,8 @@ impl MusicApp {
                 )
                 .child(self.render_track_list_with_playlist(
                     "playlist-track-list",
-                    indices,
-                    Some((playlist.id.clone(), positions)),
+                    entries,
+                    Some(playlist.id.clone()),
                     cx,
                 ))
                 .into_any_element()
@@ -1162,7 +1238,6 @@ impl MusicApp {
             .child(div().w(px(150.)).child("艺术家"))
             .child(div().w(px(190.)).child("专辑"))
             .child(div().w(px(44.)).flex().justify_end().child("时长"))
-            .child(div().w(px(26.)).flex().justify_center().child("⋮⋮"))
             .into_any_element()
     }
 

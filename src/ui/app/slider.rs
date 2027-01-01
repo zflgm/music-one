@@ -68,6 +68,11 @@ fn ratio_from_x(bounds: &Bounds<Pixels>, x: Pixels) -> Option<f32> {
     Some((relative_x / width).clamp(0.0, 1.0))
 }
 
+/// 拖动预览与松手落值共用同一套四舍五入规则，避免松手前后显示值差 1%。
+fn volume_percent_from_ratio(ratio: f32) -> f64 {
+    ((ratio.clamp(0.0, 1.0) as f64) * 100.0).round()
+}
+
 /// 供播放条 / 迷你播放条共用：返回当前应显示的 (进度比例, 当前秒数, 总时长)。
 impl MusicApp {
     pub(super) fn displayed_progress(&self, state: &PlayerState) -> (f32, f64, f64) {
@@ -120,7 +125,7 @@ impl MusicApp {
         if kind == SliderKind::Volume {
             self.muted_volume = None;
             self.volume_preview_last_at = None;
-            self.preview_volume((ratio * 100.0) as f64, true);
+            self.preview_volume(volume_percent_from_ratio(ratio), true);
         }
         self.slider_drag = Some(SliderDragState { kind, ratio });
         cx.notify();
@@ -196,7 +201,7 @@ impl MusicApp {
         }
         drag.ratio = ratio;
         if kind == SliderKind::Volume {
-            self.preview_volume((ratio * 100.0) as f64, force_preview);
+            self.preview_volume(volume_percent_from_ratio(ratio), force_preview);
         }
         cx.notify();
     }
@@ -221,7 +226,7 @@ impl MusicApp {
         match drag.kind {
             SliderKind::Volume => {
                 self.volume_preview_last_at = None;
-                let percent = (drag.ratio.clamp(0.0, 1.0) as f64 * 100.0).round();
+                let percent = volume_percent_from_ratio(drag.ratio);
                 self.set_volume(percent, cx);
             }
             SliderKind::Progress | SliderKind::MiniProgress => {
@@ -399,5 +404,13 @@ mod tests {
             size: size(px(0.), px(20.)),
         };
         assert_eq!(ratio_from_x(&bounds, px(10.)), None);
+    }
+
+    #[test]
+    fn volume_percent_rounds_and_clamps() {
+        assert_eq!(volume_percent_from_ratio(0.0), 0.0);
+        assert_eq!(volume_percent_from_ratio(0.62), 62.0);
+        assert_eq!(volume_percent_from_ratio(1.0), 100.0);
+        assert_eq!(volume_percent_from_ratio(1.5), 100.0);
     }
 }

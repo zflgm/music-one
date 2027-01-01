@@ -271,6 +271,7 @@ pub struct MusicApp {
     volume_preview_last_at: Option<Instant>,
     /// 歌单排序编辑态的手动拖拽状态。
     playlist_drag: Option<PlaylistDragUi>,
+    next_playlist_drag_id: u64,
     /// 歌单排序列表滚动句柄与视口边界，用于拖拽时实时定位与边缘自动滚动。
     playlist_sort_scroll: UniformListScrollHandle,
     playlist_sort_list_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -476,6 +477,7 @@ impl MusicApp {
             progress_hold: None,
             volume_preview_last_at: None,
             playlist_drag: None,
+            next_playlist_drag_id: 0,
             playlist_sort_scroll: UniformListScrollHandle::new(),
             playlist_sort_list_bounds,
             worker_busy: None,
@@ -559,8 +561,9 @@ impl MusicApp {
 
         let weak_close = cx.weak_entity();
         window.on_window_should_close(cx, move |_window, cx| {
-            let _ = weak_close.update(cx, |app, _cx| app.save_queue());
-            true
+            weak_close
+                .update(cx, |app, cx| app.request_window_close(cx))
+                .unwrap_or(true)
         });
 
         self.restore_paused_playback(cx);
@@ -742,14 +745,30 @@ impl MusicApp {
         false
     }
 
+    /// 关闭窗口/托盘退出前的统一收尾：保存队列；若歌单排序尚未同步，拦截退出并弹确认框。
+    pub(super) fn request_window_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.save_queue();
+        if let Some(playlist_name) = self.unsynced_sort_playlist_name() {
+            log::info(format!(
+                "关窗时存在未同步的歌单排序：《{}》，等待用户确认",
+                playlist_name
+            ));
+            self.open_unsynced_sort_close_confirm(playlist_name, cx);
+            return false;
+        }
+        true
+    }
+
     fn handle_tray_command(&mut self, command: TrayCommand, cx: &mut Context<Self>) {
         match command {
             TrayCommand::TogglePlay => self.toggle_play(cx),
             TrayCommand::Previous => self.play_relative(-1, cx),
             TrayCommand::Next => self.play_relative(1, cx),
             TrayCommand::Quit => {
+                if !self.request_window_close(cx) {
+                    return;
+                }
                 log::info("从系统托盘退出 Music One");
-                self.save_queue();
                 cx.quit();
             }
         }
