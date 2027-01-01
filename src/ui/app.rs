@@ -49,6 +49,7 @@ mod mini_player;
 mod overlays;
 mod player_bar;
 mod playlist_drag;
+mod playlist_sort;
 mod search_box;
 mod settings;
 mod settings_form;
@@ -58,7 +59,8 @@ mod text_input;
 mod views;
 
 use overlays::{
-    ContextMenuState, GlobalNotice, ModalState, PlaylistOp, PlaylistOpResult, PlaylistSortDraft,
+    ContextMenuState, GlobalNotice, ModalState, PlaylistContextMenuState, PlaylistOp,
+    PlaylistOpResult, PlaylistSortDraft, PlaylistSortMenuState,
 };
 use playlist_drag::PlaylistDragUi;
 use search_box::SearchBox;
@@ -316,6 +318,10 @@ pub struct MusicApp {
     toast: Option<GlobalNotice>,
     /// 歌曲列表右键菜单状态。
     context_menu: Option<ContextMenuState>,
+    /// 歌单列表右键菜单状态。
+    playlist_context_menu: Option<PlaylistContextMenuState>,
+    /// 歌单详情「排序」下拉菜单状态。
+    playlist_sort_menu: Option<PlaylistSortMenuState>,
     /// 当前居中弹层（输入 / 确认 / 查看信息 / 加入歌单 / 挑歌）。
     modal: Option<ModalState>,
     /// 弹层输入框（歌单名 / 弹层搜索）焦点与边界。
@@ -508,6 +514,8 @@ impl MusicApp {
             last_queue_save: Instant::now(),
             toast: None,
             context_menu: None,
+            playlist_context_menu: None,
+            playlist_sort_menu: None,
             modal: None,
             modal_input_focus,
             modal_input_focused: false,
@@ -658,9 +666,11 @@ impl MusicApp {
                 self.close_modal(window, cx);
                 return true;
             }
-            if self.context_menu.is_some() {
-                self.context_menu = None;
-                cx.notify();
+            if self.context_menu.is_some()
+                || self.playlist_context_menu.is_some()
+                || self.playlist_sort_menu.is_some()
+            {
+                self.close_context_menu(cx);
                 return true;
             }
             if self

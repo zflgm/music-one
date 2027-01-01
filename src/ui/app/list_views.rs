@@ -9,12 +9,20 @@ use gpui::{
 };
 
 use crate::core::clock;
-use crate::core::models::Playlist;
+use crate::core::models::{Playlist, PlaylistSortMode};
 use crate::ui::{icons, theme};
 
 use super::overlays::{PlaylistSortDraft, PlaylistSortSyncState};
 use super::playlist_drag::playlist_sort_placeholder_row;
+use super::playlist_sort::build_playlist_display_entries;
 use super::{DetailView, MusicApp, NavView};
+
+/// 歌曲列表的一行：`track_index` 为曲库全局下标，`playlist_server_index` 为歌单中的服务端位置。
+#[derive(Clone, Copy)]
+struct TrackListEntry {
+    track_index: Option<usize>,
+    playlist_server_index: Option<usize>,
+}
 
 pub(super) const TRACK_ROW_HEIGHT: f32 = 44.0;
 
@@ -156,22 +164,32 @@ impl MusicApp {
         indices: Vec<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let entries = indices.into_iter().map(Some).collect();
+        let entries = indices
+            .into_iter()
+            .map(|index| TrackListEntry {
+                track_index: Some(index),
+                playlist_server_index: None,
+            })
+            .collect();
         self.render_track_list_with_playlist(id, entries, None, cx)
     }
 
-    /// 渲染歌曲列表；`entries` 与显示行一一对应，`None` 表示歌单里存在但当前曲库未缓存的曲目。
+    /// 渲染歌曲列表；`entries` 与显示行一一对应，`track_index = None` 表示歌单里存在但当前曲库未缓存的曲目。
     fn render_track_list_with_playlist(
         &self,
         id: &'static str,
-        entries: Vec<Option<usize>>,
+        entries: Vec<TrackListEntry>,
         playlist_id: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = entries.len();
         let entries = Arc::new(entries);
-        let playable_indices: Arc<Vec<usize>> =
-            Arc::new(entries.iter().filter_map(|entry| *entry).collect());
+        let playable_indices: Arc<Vec<usize>> = Arc::new(
+            entries
+                .iter()
+                .filter_map(|entry| entry.track_index)
+                .collect(),
+        );
         let is_playlist_detail = playlist_id.is_some();
         let playlist_id = playlist_id.map(Arc::new);
         let list = uniform_list(
@@ -182,7 +200,9 @@ impl MusicApp {
                 let current = this.engine.state().current_index;
                 let mut rows = Vec::with_capacity(range.len());
                 for local_index in range {
-                    let Some(global_index) = entries[local_index] else {
+                    let entry = entries[local_index];
+                    let Some(global_index) = entry.track_index else {
+                        let server_index = entry.playlist_server_index.unwrap_or(local_index);
                         let mut row = div()
                             .id(("track-row-missing", local_index))
                             .w_full()
@@ -246,7 +266,7 @@ impl MusicApp {
                             row = row.child(playlist_remove_button(
                                 entity.clone(),
                                 (**pid).clone(),
-                                local_index,
+                                server_index,
                                 "（曲库中未找到）".into(),
                                 local_index,
                             ));
@@ -267,7 +287,8 @@ impl MusicApp {
                     let remove_entity = entity.clone();
                     let playlist_remove: Option<(String, usize)> = playlist_id
                         .as_ref()
-                        .map(|pid| ((**pid).clone(), local_index));
+                        .zip(entry.playlist_server_index)
+                        .map(|(pid, server_index)| ((**pid).clone(), server_index));
                     let playlist_remove_for_menu = playlist_remove.clone();
                     let track_title_for_remove = track.title.clone();
 
@@ -950,6 +971,8 @@ impl MusicApp {
                         continue;
                     };
                     let row_entity = entity.clone();
+                    let menu_entity = entity.clone();
+                    let menu_playlist_id = playlist.id.clone();
                     rows.push(
                         this.info_row(
                             "playlist-row",
@@ -959,6 +982,19 @@ impl MusicApp {
                             playlist.name.clone(),
                             format!("{} 首歌曲", playlist.song_count),
                             String::new(),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            move |event: &MouseDownEvent, _window, cx| {
+                                menu_entity.update(cx, |this, cx| {
+                                    this.open_playlist_context_menu(
+                                        &menu_playlist_id,
+                                        event.position,
+                                        cx,
+                                    );
+                                });
+                                cx.stop_propagation();
+                            },
                         )
                         .on_click(move |_event, _window, cx| {
                             let playlist_id = playlist.id.clone();
@@ -1014,6 +1050,7 @@ impl MusicApp {
             .as_ref()
             .filter(|draft| draft.playlist_id == playlist.id)
             .cloned();
+        let sort_mode = self.playlist_sort_mode(&playlist.id);
         let header_extra = if let Some(draft) = &sort_draft {
             let failed = matches!(draft.sync, PlaylistSortSyncState::Failed(_));
             let mut bar = div().flex().items_center().gap(px(6.));
@@ -1055,6 +1092,11 @@ impl MusicApp {
             bar.into_any_element()
         } else {
             let can_sort = !write_busy && playlist.track_ids.len() >= 2;
+            let sort_label = if sort_mode == PlaylistSortMode::Manual {
+                "排序 ▾".to_string()
+            } else {
+                format!("排序：{} ▾", sort_mode.short_label())
+            };
             div()
                 .flex()
                 .items_center()
@@ -1069,12 +1111,16 @@ impl MusicApp {
                         }),
                 )
                 .child(
-                    toolbar_button("playlist-sort", "排序".into(), can_sort)
+                    toolbar_button("playlist-sort", sort_label, can_sort)
                         .when(can_sort, |el| {
                             let pid = playlist_id.to_string();
-                            el.on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.enter_playlist_sort_mode(&pid, cx);
-                            }))
+                            el.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                                    this.open_playlist_sort_menu(&pid, event.position, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
                         }),
                 )
                 .child(
@@ -1117,7 +1163,11 @@ impl MusicApp {
                 draft.sync.status_text()
             )
         } else {
-            format!("{} 首歌曲 · 来自 Navidrome", playlist.track_ids.len())
+            let mut subtitle = format!("{} 首歌曲 · 来自 Navidrome", playlist.track_ids.len());
+            if sort_mode != PlaylistSortMode::Manual {
+                subtitle.push_str(&format!(" · {}", sort_mode.label()));
+            }
+            subtitle
         };
         let header = self.render_detail_header(
             None,
@@ -1160,19 +1210,16 @@ impl MusicApp {
                 .child(body)
                 .into_any_element();
         }
-        let lookup: HashMap<&str, usize> = self
-            .tracks
-            .iter()
-            .enumerate()
-            .map(|(index, track)| (track.id.as_str(), index))
-            .collect();
         // 与排序编辑态使用同一套“每首歌一行”的展示口径：曲库未缓存的歌单曲目也保留占位行，
         // 方便用户看到歌单真实曲目数并移除，不会因为缓存缺失而在两种模式间跳行。
-        let entries: Vec<Option<usize>> = playlist
-            .track_ids
-            .iter()
-            .map(|track_id| lookup.get(track_id.as_str()).copied())
-            .collect();
+        let entries: Vec<TrackListEntry> =
+            build_playlist_display_entries(&self.tracks, &playlist, sort_mode)
+                .into_iter()
+                .map(|entry| TrackListEntry {
+                    track_index: entry.track_index,
+                    playlist_server_index: Some(entry.server_index),
+                })
+                .collect();
         let content = if playlist.track_ids.is_empty() {
             self.render_empty_state(
                 icons::PLAYLIST,

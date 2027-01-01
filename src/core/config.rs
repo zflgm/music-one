@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -6,7 +7,10 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::core::{log, models::SourceKind};
+use crate::core::{
+    log,
+    models::{PlaylistSortMode, SourceKind},
+};
 
 /// 主题偏好。Batch 1 只实现深色外观，其余选项保留给后续批次。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -34,6 +38,9 @@ pub struct AppConfig {
     pub show_track_tech_ids: bool,
     /// 单曲下载目录；None 表示使用默认目录 `%USERPROFILE%\Music\Music One`。
     pub download_dir: Option<String>,
+    /// 各歌单的本地展示排序方式；只保存非手动模式，未出现的歌单默认手动排序。
+    #[serde(default)]
+    pub playlist_sort_modes: BTreeMap<String, PlaylistSortMode>,
 }
 
 impl Default for AppConfig {
@@ -48,6 +55,7 @@ impl Default for AppConfig {
             show_random_all: false,
             show_track_tech_ids: false,
             download_dir: None,
+            playlist_sort_modes: BTreeMap::new(),
         }
     }
 }
@@ -237,6 +245,32 @@ mod tests {
         assert!(!config.show_random_all);
         assert!(!config.show_track_tech_ids);
         assert_eq!(config.download_dir, None);
+        assert!(config.playlist_sort_modes.is_empty());
+    }
+
+    #[test]
+    fn playlist_sort_modes_roundtrip_and_old_config_defaults_to_empty() {
+        let old = r#"{"theme":"dark","volume":70.0}"#;
+        let config: AppConfig = serde_json::from_str(old).unwrap();
+        assert!(config.playlist_sort_modes.is_empty());
+
+        let mut config = AppConfig::default();
+        config
+            .playlist_sort_modes
+            .insert("pl-1".into(), PlaylistSortMode::Title);
+        config
+            .playlist_sort_modes
+            .insert("pl-2".into(), PlaylistSortMode::Album);
+        let json = serde_json::to_string(&config).unwrap();
+        let loaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            loaded.playlist_sort_modes.get("pl-1").copied(),
+            Some(PlaylistSortMode::Title)
+        );
+        assert_eq!(
+            loaded.playlist_sort_modes.get("pl-2").copied(),
+            Some(PlaylistSortMode::Album)
+        );
     }
 
     #[test]

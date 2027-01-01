@@ -98,6 +98,37 @@ pub struct Playlist {
     pub track_ids: Vec<String>,
 }
 
+/// 歌单展示排序方式。仅作为本地视图状态，不改变服务端保存的自定义顺序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaylistSortMode {
+    #[default]
+    Manual,
+    Title,
+    Artist,
+    Album,
+}
+
+impl PlaylistSortMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlaylistSortMode::Manual => "手动排序",
+            PlaylistSortMode::Title => "按歌名排序",
+            PlaylistSortMode::Artist => "按歌手排序",
+            PlaylistSortMode::Album => "按专辑排序",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            PlaylistSortMode::Manual => "手动",
+            PlaylistSortMode::Title => "歌名",
+            PlaylistSortMode::Artist => "歌手",
+            PlaylistSortMode::Album => "专辑",
+        }
+    }
+}
+
 pub fn format_duration(total_secs: u32) -> String {
     let minutes = total_secs / 60;
     let seconds = total_secs % 60;

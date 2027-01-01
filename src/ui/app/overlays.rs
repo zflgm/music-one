@@ -16,12 +16,13 @@ use crate::core::{
     download::{download_track, DownloadError},
     library::LibraryCache,
     log,
-    models::{Playlist, SourceKind, Track},
+    models::{Playlist, PlaylistSortMode, SourceKind, Track},
     navidrome::{NavidromeClient, PlaylistDetail, PlaylistSummary},
 };
 use crate::player::PlayQueue;
 use crate::ui::theme;
 
+use super::playlist_sort::build_playlist_display_entries;
 use super::text_input::{
     char_index_at_x_plain, modal_scroll_offset, register_modal_input_canvas,
     render_modal_field_content,
@@ -42,6 +43,18 @@ pub(super) struct ContextMenuState {
     pub indices: Vec<usize>,
     /// 歌单详情右键时附带：歌单 ID 与该行在服务端歌单中的位置下标（从 0 开始）。
     pub playlist_remove: Option<(String, usize)>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PlaylistContextMenuState {
+    pub playlist_id: String,
+    pub position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PlaylistSortMenuState {
+    pub playlist_id: String,
+    pub position: Point<Pixels>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,6 +359,51 @@ struct ContextItem {
     danger: bool,
 }
 
+#[derive(Clone)]
+enum PlaylistContextAction {
+    Open,
+    PlayAll,
+    AddToQueue,
+    Rename,
+    AddSongs,
+    Refresh,
+    Delete,
+}
+
+struct PlaylistContextItem {
+    label: String,
+    action: PlaylistContextAction,
+    enabled: bool,
+    danger: bool,
+}
+
+#[derive(Clone)]
+enum PlaylistSortAction {
+    Manual,
+    Drag,
+    Title,
+    Artist,
+    Album,
+}
+
+impl PlaylistSortAction {
+    fn mode(&self) -> Option<PlaylistSortMode> {
+        match self {
+            PlaylistSortAction::Title => Some(PlaylistSortMode::Title),
+            PlaylistSortAction::Artist => Some(PlaylistSortMode::Artist),
+            PlaylistSortAction::Album => Some(PlaylistSortMode::Album),
+            PlaylistSortAction::Manual | PlaylistSortAction::Drag => None,
+        }
+    }
+}
+
+struct PlaylistSortMenuItem {
+    label: String,
+    action: PlaylistSortAction,
+    active: bool,
+    enabled: bool,
+}
+
 impl MusicApp {
     // ---------- 全局轻提示 ----------
 
@@ -588,17 +646,360 @@ impl MusicApp {
             indices,
             playlist_remove,
         });
+        self.playlist_context_menu = None;
+        self.playlist_sort_menu = None;
+        cx.notify();
+    }
+
+    pub(super) fn open_playlist_context_menu(
+        &mut self,
+        playlist_id: &str,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.playlists.iter().any(|playlist| playlist.id == playlist_id) {
+            return;
+        }
+        self.playlist_context_menu = Some(PlaylistContextMenuState {
+            playlist_id: playlist_id.to_string(),
+            position,
+        });
+        self.context_menu = None;
+        self.playlist_sort_menu = None;
         cx.notify();
     }
 
     pub(super) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
+        let changed = self.context_menu.take().is_some()
+            || self.playlist_context_menu.take().is_some()
+            || self.playlist_sort_menu.take().is_some();
+        if changed {
             cx.notify();
         }
     }
 
     pub(super) fn close_context_menu_on_root_click(&mut self, cx: &mut Context<Self>) {
         self.close_context_menu(cx);
+    }
+
+    // ---------- 歌单排序方式（仅本地展示） ----------
+
+    pub(super) fn playlist_sort_mode(&self, playlist_id: &str) -> PlaylistSortMode {
+        self.config
+            .playlist_sort_modes
+            .get(playlist_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn set_playlist_sort_mode(
+        &mut self,
+        playlist_id: &str,
+        mode: PlaylistSortMode,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.playlist_sort_mode(playlist_id);
+        if previous == mode {
+            return;
+        }
+        if mode == PlaylistSortMode::Manual {
+            self.config.playlist_sort_modes.remove(playlist_id);
+        } else {
+            self.config
+                .playlist_sort_modes
+                .insert(playlist_id.to_string(), mode);
+        }
+        if let Err(error) = self.config.save_to(&config::config_path()) {
+            log::warn(format!("保存歌单排序方式失败：{error:#}"));
+        }
+        let name = self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+            .map(|playlist| playlist.name.clone())
+            .unwrap_or_else(|| playlist_id.to_string());
+        log::info(format!("歌单展示排序：《{name}》→ {}", mode.label()));
+        cx.notify();
+    }
+
+    pub(super) fn open_playlist_sort_menu(
+        &mut self,
+        playlist_id: &str,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(playlist) = self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+        else {
+            return;
+        };
+        if playlist.track_ids.len() < 2 {
+            return;
+        }
+        if self.playlist_write_busy {
+            self.show_toast(NoticeKind::Info, "歌单正在写入，请稍候再操作", cx);
+            return;
+        }
+        if self.playlist_sort_draft.is_some() {
+            self.show_toast(NoticeKind::Info, "歌单正在同步排序，请稍候再操作", cx);
+            return;
+        }
+        self.playlist_sort_menu = Some(PlaylistSortMenuState {
+            playlist_id: playlist_id.to_string(),
+            position,
+        });
+        self.context_menu = None;
+        self.playlist_context_menu = None;
+        cx.notify();
+    }
+
+    fn handle_playlist_sort_menu_action(
+        &mut self,
+        action: PlaylistSortAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.playlist_sort_menu.take() else {
+            return;
+        };
+        let playlist_id = state.playlist_id;
+        let current_mode = self.playlist_sort_mode(&playlist_id);
+        match action {
+            PlaylistSortAction::Manual => {
+                if current_mode != PlaylistSortMode::Manual {
+                    self.set_playlist_sort_mode(&playlist_id, PlaylistSortMode::Manual, cx);
+                    self.show_toast(
+                        NoticeKind::Info,
+                        "已恢复手动排序（自定义顺序未修改）",
+                        cx,
+                    );
+                }
+            }
+            PlaylistSortAction::Drag => {
+                if self.playlist_write_busy {
+                    self.show_toast(NoticeKind::Info, "歌单正在写入，请稍候再操作", cx);
+                    cx.notify();
+                    return;
+                }
+                if self.playlist_sort_draft.is_some() {
+                    self.show_toast(NoticeKind::Info, "歌单正在同步排序，请稍候再操作", cx);
+                    cx.notify();
+                    return;
+                }
+                if current_mode != PlaylistSortMode::Manual {
+                    self.set_playlist_sort_mode(&playlist_id, PlaylistSortMode::Manual, cx);
+                }
+                self.enter_playlist_sort_mode(&playlist_id, cx);
+            }
+            action => {
+                let Some(mode) = action.mode() else {
+                    cx.notify();
+                    return;
+                };
+                if current_mode != mode {
+                    self.set_playlist_sort_mode(&playlist_id, mode, cx);
+                    self.show_toast(
+                        NoticeKind::Info,
+                        format!("{}，自定义顺序未修改", mode.label()),
+                        cx,
+                    );
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn playlist_context_items(&self, playlist_id: &str) -> Vec<PlaylistContextItem> {
+        let Some(playlist) = self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+        else {
+            return Vec::new();
+        };
+        let mode = self.playlist_sort_mode(&playlist.id);
+        let can_play = build_playlist_display_entries(&self.tracks, playlist, mode)
+            .iter()
+            .any(|entry| entry.track_index.is_some());
+        let sort_active = self.has_active_sort_draft_for(&playlist.id);
+        let write_blocked = self.playlist_write_busy || sort_active;
+        let refresh_blocked = self.tracks_are_demo
+            || self.navidrome_credentials().is_none()
+            || self.detail_refresh_inflight.as_deref() == Some(playlist.id.as_str())
+            || sort_active;
+        vec![
+            PlaylistContextItem {
+                label: "打开歌单".into(),
+                action: PlaylistContextAction::Open,
+                enabled: true,
+                danger: false,
+            },
+            PlaylistContextItem {
+                label: "播放全部".into(),
+                action: PlaylistContextAction::PlayAll,
+                enabled: can_play,
+                danger: false,
+            },
+            PlaylistContextItem {
+                label: "加入队列".into(),
+                action: PlaylistContextAction::AddToQueue,
+                enabled: can_play,
+                danger: false,
+            },
+            PlaylistContextItem {
+                label: "重命名".into(),
+                action: PlaylistContextAction::Rename,
+                enabled: !write_blocked,
+                danger: false,
+            },
+            PlaylistContextItem {
+                label: "添加歌曲…".into(),
+                action: PlaylistContextAction::AddSongs,
+                enabled: !write_blocked,
+                danger: false,
+            },
+            PlaylistContextItem {
+                label: "刷新".into(),
+                action: PlaylistContextAction::Refresh,
+                enabled: !refresh_blocked,
+                danger: false,
+            },
+            PlaylistContextItem {
+                label: "删除歌单".into(),
+                action: PlaylistContextAction::Delete,
+                enabled: !write_blocked,
+                danger: true,
+            },
+        ]
+    }
+
+    fn handle_playlist_context_action(
+        &mut self,
+        action: PlaylistContextAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.playlist_context_menu.take() else {
+            return;
+        };
+        let playlist_id = state.playlist_id;
+        let Some(playlist) = self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+            .cloned()
+        else {
+            cx.notify();
+            return;
+        };
+        match action {
+            PlaylistContextAction::Open => {
+                self.open_detail(DetailView::Playlist(playlist.id), NavView::Playlists, cx);
+            }
+            PlaylistContextAction::PlayAll => {
+                let mode = self.playlist_sort_mode(&playlist.id);
+                let indices: Vec<usize> =
+                    build_playlist_display_entries(&self.tracks, &playlist, mode)
+                        .into_iter()
+                        .filter_map(|entry| entry.track_index)
+                        .collect();
+                if indices.is_empty() {
+                    self.show_toast(NoticeKind::Info, "歌单里没有可播放的歌曲", cx);
+                } else {
+                    log::info(format!("播放歌单：《{}》（{} 首）", playlist.name, indices.len()));
+                    let first = indices[0];
+                    self.play_in_context(indices, first, cx);
+                }
+            }
+            PlaylistContextAction::AddToQueue => {
+                let mode = self.playlist_sort_mode(&playlist.id);
+                let indices: Vec<usize> =
+                    build_playlist_display_entries(&self.tracks, &playlist, mode)
+                        .into_iter()
+                        .filter_map(|entry| entry.track_index)
+                        .collect();
+                if indices.is_empty() {
+                    self.show_toast(NoticeKind::Info, "歌单里没有可播放的歌曲", cx);
+                } else {
+                    let count = indices.len();
+                    for index in indices {
+                        self.queue.append(index);
+                    }
+                    self.save_queue();
+                    log::info(format!(
+                        "歌单加入队列：《{}》（{} 首，队列共 {} 首）",
+                        playlist.name,
+                        count,
+                        self.queue.len()
+                    ));
+                    self.show_toast(
+                        NoticeKind::Info,
+                        format!("已加入队列：{} 首（队列共 {} 首）", count, self.queue.len()),
+                        cx,
+                    );
+                }
+            }
+            PlaylistContextAction::Rename => {
+                self.open_rename_playlist_prompt(&playlist.id, window, cx);
+            }
+            PlaylistContextAction::AddSongs => {
+                self.open_pick_songs_modal(&playlist.id, window, cx);
+            }
+            PlaylistContextAction::Refresh => {
+                self.manual_refresh_playlist(&playlist.id, cx);
+            }
+            PlaylistContextAction::Delete => {
+                self.open_delete_playlist_confirm(&playlist.id, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn playlist_sort_menu_items(&self, playlist_id: &str) -> Vec<PlaylistSortMenuItem> {
+        let Some(playlist) = self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+        else {
+            return Vec::new();
+        };
+        let mode = self.playlist_sort_mode(playlist_id);
+        let can_drag = playlist.track_ids.len() >= 2
+            && !self.playlist_write_busy
+            && self.playlist_sort_draft.is_none();
+        vec![
+            PlaylistSortMenuItem {
+                label: "手动排序".into(),
+                action: PlaylistSortAction::Manual,
+                active: mode == PlaylistSortMode::Manual,
+                enabled: true,
+            },
+            PlaylistSortMenuItem {
+                label: "拖动排序…".into(),
+                action: PlaylistSortAction::Drag,
+                active: false,
+                enabled: can_drag,
+            },
+            PlaylistSortMenuItem {
+                label: "按歌名排序".into(),
+                action: PlaylistSortAction::Title,
+                active: mode == PlaylistSortMode::Title,
+                enabled: true,
+            },
+            PlaylistSortMenuItem {
+                label: "按歌手排序".into(),
+                action: PlaylistSortAction::Artist,
+                active: mode == PlaylistSortMode::Artist,
+                enabled: true,
+            },
+            PlaylistSortMenuItem {
+                label: "按专辑排序".into(),
+                action: PlaylistSortAction::Album,
+                active: mode == PlaylistSortMode::Album,
+                enabled: true,
+            },
+        ]
     }
 
     fn find_album_for_track(&self, track: &Track) -> Option<String> {
@@ -2384,6 +2785,16 @@ impl MusicApp {
                             }
                         }
                         self.playlists.retain(|playlist| playlist.id != playlist_id);
+                        if self
+                            .config
+                            .playlist_sort_modes
+                            .remove(&playlist_id)
+                            .is_some()
+                        {
+                            if let Err(error) = self.config.save_to(&config::config_path()) {
+                                log::warn(format!("清理歌单排序方式配置失败：{error:#}"));
+                            }
+                        }
                         if matches!(&self.detail, Some(DetailView::Playlist(id)) if id == &playlist_id)
                         {
                             self.detail = None;
@@ -2756,6 +3167,12 @@ impl MusicApp {
             if let Some(menu) = self.render_context_menu(cx) {
                 overlays.push(menu);
             }
+            if let Some(menu) = self.render_playlist_context_menu(cx) {
+                overlays.push(menu);
+            }
+            if let Some(menu) = self.render_playlist_sort_menu(cx) {
+                overlays.push(menu);
+            }
         }
         if let Some(modal) = self.render_modal(cx) {
             overlays.push(modal);
@@ -2828,6 +3245,151 @@ impl MusicApp {
                                 .child("×"),
                         ),
                 )
+                .into_any_element(),
+        )
+    }
+
+    fn render_playlist_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.playlist_context_menu.as_ref()?.clone();
+        let items = self.playlist_context_items(&state.playlist_id);
+        if items.is_empty() {
+            return None;
+        }
+        let mut menu = div()
+            .id("playlist-context-menu")
+            .w(px(188.))
+            .py(px(6.))
+            .px(px(6.))
+            .rounded_xl()
+            .bg(rgb(theme::SURFACE()))
+            .border_1()
+            .border_color(rgb(theme::BORDER()))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        for (index, item) in items.into_iter().enumerate() {
+            let enabled = item.enabled;
+            let color = if !enabled {
+                theme::TEXT_MUTED()
+            } else if item.danger {
+                theme::DANGER()
+            } else {
+                theme::TEXT()
+            };
+            let action = item.action;
+            let action_for_click = action.clone();
+            let mut row = div()
+                .id(("playlist-context-menu-item", index))
+                .px(px(10.))
+                .h(px(32.))
+                .flex_none()
+                .rounded_lg()
+                .flex()
+                .items_center()
+                .text_size(px(12.5))
+                .text_color(rgb(color))
+                .child(item.label);
+            if enabled {
+                row = row.cursor(CursorStyle::PointingHand).hover(|style| {
+                    style.bg(rgb(theme::ROW_HOVER()))
+                });
+                row = row.on_click(cx.listener(move |this, _event, window, cx| {
+                    this.handle_playlist_context_action(action_for_click.clone(), window, cx);
+                    cx.stop_propagation();
+                }));
+            }
+            menu = menu.child(row);
+        }
+        Some(
+            anchored()
+                .position(state.position)
+                .snap_to_window_with_margin(px(10.))
+                .child(menu)
+                .into_any_element(),
+        )
+    }
+
+    fn render_playlist_sort_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.playlist_sort_menu.as_ref()?.clone();
+        let items = self.playlist_sort_menu_items(&state.playlist_id);
+        if items.is_empty() {
+            return None;
+        }
+        let mut menu = div()
+            .id("playlist-sort-menu")
+            .w(px(208.))
+            .py(px(6.))
+            .px(px(6.))
+            .rounded_xl()
+            .bg(rgb(theme::SURFACE()))
+            .border_1()
+            .border_color(rgb(theme::BORDER()))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        for (index, item) in items.into_iter().enumerate() {
+            let enabled = item.enabled;
+            let color = if enabled {
+                if item.active {
+                    theme::ACCENT()
+                } else {
+                    theme::TEXT()
+                }
+            } else {
+                theme::TEXT_MUTED()
+            };
+            let action = item.action;
+            let action_for_click = action.clone();
+            let mut row = div()
+                .id(("playlist-sort-menu-item", index))
+                .px(px(8.))
+                .h(px(32.))
+                .flex_none()
+                .rounded_lg()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(12.5))
+                .text_color(rgb(color))
+                .child(
+                    div()
+                        .w(px(14.))
+                        .flex_none()
+                        .text_size(px(12.))
+                        .child(if item.active { "✓" } else { "" }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .font_weight(if item.active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child(item.label),
+                );
+            if enabled {
+                row = row.cursor(CursorStyle::PointingHand).hover(|style| {
+                    style.bg(rgb(theme::ROW_HOVER()))
+                });
+                row = row.on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.handle_playlist_sort_menu_action(action_for_click.clone(), cx);
+                    cx.stop_propagation();
+                }));
+            }
+            menu = menu.child(row);
+        }
+        Some(
+            anchored()
+                .position(state.position)
+                .snap_to_window_with_margin(px(10.))
+                .child(menu)
                 .into_any_element(),
         )
     }

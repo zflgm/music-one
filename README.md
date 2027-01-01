@@ -2,8 +2,6 @@
 
 纯听歌的 Windows 桌面音乐客户端，基于 **Rust + GPUI + libmpv**，界面风格简洁，默认深色主题。
 
-![Music One 全部歌曲页](docs/screenshots/batch2-songs.png)
-
 ## 当前进度
 
 | 批次 | 内容 | 状态 |
