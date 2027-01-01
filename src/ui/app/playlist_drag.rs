@@ -1,21 +1,24 @@
-//! 歌单排序编辑态的整行拖拽：实时换位预览 + 悬浮卡片 + 边缘自动滚动，落位后自动保存。
+//! 歌单自定义排序的整行拖拽：实时换位预览 + 悬浮卡片 + 边缘自动滚动，落位后自动保存。
 //!
 //! 鼠标移动/松开由窗口级监听接管（见 slider::window_drag_mouse_listeners），
 //! 因此指针拖出窗口后仍持续跟手，在窗口外松手也能正常提交。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, Point, div,
     prelude::*, px, rgb,
 };
 
+use crate::core::models::PlaylistSortMode;
+use crate::log;
 use crate::ui::theme;
 
 use super::list_views::TRACK_ROW_HEIGHT;
+use super::overlays::PlaylistSortDraft;
 use super::MusicApp;
 
-const DRAG_THRESHOLD_SQ: f32 = 9.0; // 3px
+const DRAG_THRESHOLD_SQ: f32 = 36.0; // 6px：区分单击播放与拖动排序
 const AUTOSCROLL_TICK_MS: u64 = 16;
 const AUTOSCROLL_EDGE: f32 = 48.0;
 const AUTOSCROLL_MIN_STEP: f32 = 1.5;
@@ -44,21 +47,43 @@ pub(super) struct PlaylistDragUi {
 impl MusicApp {
     pub(super) fn begin_playlist_drag(
         &mut self,
+        playlist_id: &str,
         local_index: usize,
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        if self.playlist_drag.is_some() {
+        if self.playlist_drag.is_some() || self.playlist_write_busy {
             return;
         }
-        let Some(draft) = self.playlist_sort_draft.as_ref() else {
+        if self.playlist_sort_mode(playlist_id) != PlaylistSortMode::Manual {
+            return;
+        }
+        let Some(playlist) = self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+            .cloned()
+        else {
             return;
         };
-        if local_index >= draft.ids.len() {
+        if playlist.track_ids.len() < 2 {
             return;
         }
-        let (title, artist, album, duration) = draft
-            .ids
+        if self.playlist_sort_draft.as_ref().is_some_and(|draft| {
+            draft.playlist_id != playlist_id
+        }) {
+            return;
+        }
+        let ids = self
+            .playlist_sort_draft
+            .as_ref()
+            .filter(|draft| draft.playlist_id == playlist_id)
+            .map(|draft| draft.ids.clone())
+            .unwrap_or_else(|| playlist.track_ids.clone());
+        if local_index >= ids.len() {
+            return;
+        }
+        let (title, artist, album, duration) = ids
             .get(local_index)
             .and_then(|track_id| self.tracks.iter().find(|track| &track.id == track_id))
             .map(|track| {
@@ -105,8 +130,9 @@ impl MusicApp {
 
         self.next_playlist_drag_id = self.next_playlist_drag_id.wrapping_add(1);
         let drag_id = self.next_playlist_drag_id;
+        self.suppress_playlist_click_until = None;
         self.playlist_drag = Some(PlaylistDragUi {
-            playlist_id: draft.playlist_id.clone(),
+            playlist_id: playlist_id.to_string(),
             drag_id,
             moved: false,
             current_index: local_index,
@@ -121,7 +147,7 @@ impl MusicApp {
             start_pointer_y: pointer_y,
             pointer_x,
             pointer_y,
-            original_ids: draft.ids.clone(),
+            original_ids: ids,
         });
         self.spawn_playlist_drag_scroll_loop(drag_id, cx);
         cx.notify();
@@ -135,17 +161,13 @@ impl MusicApp {
         if self.playlist_drag.is_none() {
             return;
         }
-        if self.playlist_sort_draft.is_none() {
-            self.playlist_drag = None;
-            cx.notify();
-            return;
-        }
         if event.pressed_button != Some(MouseButton::Left) {
             self.finish_playlist_drag(cx);
             return;
         }
         let pointer_x = event.position.x.as_f32();
         let pointer_y = event.position.y.as_f32();
+        let mut just_moved = false;
         if let Some(drag) = self.playlist_drag.as_mut() {
             drag.pointer_x = pointer_x;
             drag.pointer_y = pointer_y;
@@ -154,10 +176,42 @@ impl MusicApp {
                 let dy = pointer_y - drag.start_pointer_y;
                 if dx * dx + dy * dy >= DRAG_THRESHOLD_SQ {
                     drag.moved = true;
+                    just_moved = true;
                 }
             }
         }
-        if self.playlist_drag.as_ref().is_some_and(|drag| drag.moved) {
+        if just_moved {
+            let Some((playlist_id, original_ids)) = self
+                .playlist_drag
+                .as_ref()
+                .map(|drag| (drag.playlist_id.clone(), drag.original_ids.clone()))
+            else {
+                return;
+            };
+            if self
+                .playlist_sort_draft
+                .as_ref()
+                .map_or(true, |draft| draft.playlist_id != playlist_id)
+            {
+                self.playlist_sort_draft =
+                    Some(PlaylistSortDraft::new(playlist_id, original_ids));
+                log::info("开始在自定义排序中拖动歌曲");
+            }
+        }
+        let dragged_playlist = self
+            .playlist_drag
+            .as_ref()
+            .filter(|drag| drag.moved)
+            .map(|drag| drag.playlist_id.clone());
+        if let Some(playlist_id) = dragged_playlist {
+            let draft_matches = self
+                .playlist_sort_draft
+                .as_ref()
+                .is_some_and(|draft| draft.playlist_id == playlist_id);
+            if !draft_matches {
+                self.finish_playlist_drag(cx);
+                return;
+            }
             self.update_playlist_drag_target(cx);
         }
         cx.notify();
@@ -168,11 +222,24 @@ impl MusicApp {
         let Some(drag) = self.playlist_drag.take() else {
             return;
         };
-        let changed = self.playlist_sort_draft.as_ref().is_some_and(|draft| {
-            draft.playlist_id == drag.playlist_id && drag.moved && draft.ids != drag.original_ids
-        });
-        if changed {
-            self.mark_playlist_sort_changed(cx);
+        if drag.moved {
+            self.suppress_playlist_click_until =
+                Some(Instant::now() + Duration::from_millis(250));
+            let changed = self.playlist_sort_draft.as_ref().is_some_and(|draft| {
+                draft.playlist_id == drag.playlist_id && draft.ids != drag.original_ids
+            });
+            if changed {
+                self.mark_playlist_sort_changed(cx);
+            } else {
+                let clean = self.playlist_sort_draft.as_ref().is_some_and(|draft| {
+                    draft.playlist_id == drag.playlist_id
+                        && draft.ids == draft.confirmed_ids
+                        && draft.inflight_rev.is_none()
+                });
+                if clean {
+                    self.playlist_sort_draft = None;
+                }
+            }
         }
         cx.notify();
     }
@@ -182,12 +249,32 @@ impl MusicApp {
         let Some(drag) = self.playlist_drag.take() else {
             return;
         };
+        if drag.moved {
+            self.suppress_playlist_click_until =
+                Some(Instant::now() + Duration::from_millis(250));
+        }
+        let mut clear_draft = false;
         if let Some(draft) = self.playlist_sort_draft.as_mut() {
             if draft.playlist_id == drag.playlist_id && draft.ids.len() == drag.original_ids.len() {
                 draft.ids = drag.original_ids;
             }
+            if draft.ids == draft.confirmed_ids && draft.inflight_rev.is_none() {
+                draft.sync = super::overlays::PlaylistSortSyncState::Synced;
+                clear_draft = true;
+            }
+        }
+        if clear_draft {
+            self.playlist_sort_draft = None;
         }
         cx.notify();
+    }
+
+    /// 拖拽松手后紧跟的 click 用于防误触播放；只消费一次。
+    pub(super) fn consume_playlist_drag_click_suppression(&mut self) -> bool {
+        let Some(until) = self.suppress_playlist_click_until.take() else {
+            return false;
+        };
+        Instant::now() <= until
     }
 
     fn spawn_playlist_drag_scroll_loop(&mut self, drag_id: u64, cx: &mut Context<Self>) {
@@ -430,21 +517,33 @@ pub(super) fn playlist_sort_placeholder_row(local_index: usize) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(12.))
+        .child(div().w(px(28.)).flex_none())
         .child(
             div()
-                .w(px(24.))
-                .flex_none()
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
-                .justify_center()
-                .text_size(px(15.))
-                .text_color(rgb(theme::ACCENT_SOFT()))
-                .child("⋮⋮"),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(theme::ACCENT_SOFT()))
-                .child("正在调整到这里…"),
+                .items_center()
+                .gap(px(9.))
+                .child(
+                    div()
+                        .size(px(26.))
+                        .flex_none()
+                        .rounded_lg()
+                        .bg(rgb(theme::ACCENT_DIM()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(rgb(theme::ACCENT_SOFT()))
+                        .child("⋮⋮"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::ACCENT_SOFT()))
+                        .child("正在调整到这里…"),
+                ),
         )
         .into_any_element()
 }

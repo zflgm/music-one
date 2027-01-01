@@ -65,17 +65,6 @@ pub(super) enum PlaylistSortSyncState {
     Failed(String),
 }
 
-impl PlaylistSortSyncState {
-    pub(super) fn status_text(&self) -> &'static str {
-        match self {
-            PlaylistSortSyncState::Synced => "已同步",
-            PlaylistSortSyncState::Pending => "保存中…",
-            PlaylistSortSyncState::Saving => "保存中…",
-            PlaylistSortSyncState::Failed(_) => "同步失败",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct PlaylistSortDraft {
     pub playlist_id: String,
@@ -91,7 +80,7 @@ pub(super) struct PlaylistSortDraft {
 }
 
 impl PlaylistSortDraft {
-    fn new(playlist_id: String, ids: Vec<String>) -> Self {
+    pub(super) fn new(playlist_id: String, ids: Vec<String>) -> Self {
         Self {
             playlist_id,
             ids: ids.clone(),
@@ -238,8 +227,6 @@ pub(super) enum ChoiceAction {
     PromptSaveQueue {
         track_ids: Vec<String>,
     },
-    RetryPlaylistSortAndFinish,
-    RollbackPlaylistSortAndFinish,
 }
 
 #[derive(Debug, Clone)]
@@ -382,7 +369,6 @@ struct PlaylistContextItem {
 #[derive(Clone)]
 enum PlaylistSortAction {
     Manual,
-    Drag,
     Title,
     Artist,
     Album,
@@ -394,7 +380,7 @@ impl PlaylistSortAction {
             PlaylistSortAction::Title => Some(PlaylistSortMode::Title),
             PlaylistSortAction::Artist => Some(PlaylistSortMode::Artist),
             PlaylistSortAction::Album => Some(PlaylistSortMode::Album),
-            PlaylistSortAction::Manual | PlaylistSortAction::Drag => None,
+            PlaylistSortAction::Manual => None,
         }
     }
 }
@@ -773,26 +759,10 @@ impl MusicApp {
                     self.set_playlist_sort_mode(&playlist_id, PlaylistSortMode::Manual, cx);
                     self.show_toast(
                         NoticeKind::Info,
-                        "已恢复手动排序（自定义顺序未修改）",
+                        "已切换为自定义排序（可拖动歌曲调整顺序，原自定义顺序未修改）",
                         cx,
                     );
                 }
-            }
-            PlaylistSortAction::Drag => {
-                if self.playlist_write_busy {
-                    self.show_toast(NoticeKind::Info, "歌单正在写入，请稍候再操作", cx);
-                    cx.notify();
-                    return;
-                }
-                if self.playlist_sort_draft.is_some() {
-                    self.show_toast(NoticeKind::Info, "歌单正在同步排序，请稍候再操作", cx);
-                    cx.notify();
-                    return;
-                }
-                if current_mode != PlaylistSortMode::Manual {
-                    self.set_playlist_sort_mode(&playlist_id, PlaylistSortMode::Manual, cx);
-                }
-                self.enter_playlist_sort_mode(&playlist_id, cx);
             }
             action => {
                 let Some(mode) = action.mode() else {
@@ -959,29 +929,13 @@ impl MusicApp {
     }
 
     fn playlist_sort_menu_items(&self, playlist_id: &str) -> Vec<PlaylistSortMenuItem> {
-        let Some(playlist) = self
-            .playlists
-            .iter()
-            .find(|playlist| playlist.id == playlist_id)
-        else {
-            return Vec::new();
-        };
         let mode = self.playlist_sort_mode(playlist_id);
-        let can_drag = playlist.track_ids.len() >= 2
-            && !self.playlist_write_busy
-            && self.playlist_sort_draft.is_none();
         vec![
             PlaylistSortMenuItem {
-                label: "手动排序".into(),
+                label: "自定义排序".into(),
                 action: PlaylistSortAction::Manual,
                 active: mode == PlaylistSortMode::Manual,
                 enabled: true,
-            },
-            PlaylistSortMenuItem {
-                label: "拖动排序…".into(),
-                action: PlaylistSortAction::Drag,
-                active: false,
-                enabled: can_drag,
             },
             PlaylistSortMenuItem {
                 label: "按歌名排序".into(),
@@ -1826,29 +1780,6 @@ impl MusicApp {
                 // 窗口已存在，直接聚焦输入框。
                 self.focus_modal_input(window, cx);
             }
-            ChoiceAction::RetryPlaylistSortAndFinish => {
-                self.close_modal(window, cx);
-                if let Some(draft) = self.playlist_sort_draft.as_mut() {
-                    draft.exit_after_sync = true;
-                }
-                self.retry_playlist_sort_save(cx);
-            }
-            ChoiceAction::RollbackPlaylistSortAndFinish => {
-                self.close_modal(window, cx);
-                let can_rollback = self
-                    .playlist_sort_draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.inflight_rev.is_none());
-                if can_rollback {
-                    self.rollback_playlist_sort(cx);
-                    self.finish_playlist_sort_mode(cx);
-                    self.show_toast(
-                        NoticeKind::Info,
-                        "已放弃本次排序修改，恢复为上次同步的顺序",
-                        cx,
-                    );
-                }
-            }
         }
     }
 
@@ -2214,35 +2145,6 @@ impl MusicApp {
         cx.notify();
     }
 
-    pub(super) fn enter_playlist_sort_mode(&mut self, playlist_id: &str, cx: &mut Context<Self>) {
-        if self.playlist_write_busy {
-            return;
-        }
-        if let Some(existing) = &self.playlist_sort_draft {
-            if existing.playlist_id != playlist_id {
-                self.show_toast(NoticeKind::Info, "上一个歌单正在同步排序，请稍候", cx);
-            }
-            return;
-        }
-        let Some(playlist) = self
-            .playlists
-            .iter()
-            .find(|playlist| playlist.id == playlist_id)
-            .cloned()
-        else {
-            return;
-        };
-        if playlist.track_ids.len() < 2 {
-            self.show_toast(NoticeKind::Info, "歌单至少要有 2 首歌才能排序", cx);
-            return;
-        }
-        self.playlist_sort_draft = Some(PlaylistSortDraft::new(playlist.id, playlist.track_ids));
-        self.playlist_drag = None;
-        self.context_menu = None;
-        log::info("进入歌单排序编辑态");
-        cx.notify();
-    }
-
     /// 拖动落位后调用：本地顺序立即生效，稍后自动同步到后端。
     pub(super) fn mark_playlist_sort_changed(&mut self, cx: &mut Context<Self>) {
         let Some((playlist_id, ids, seq)) = ({
@@ -2304,6 +2206,13 @@ impl MusicApp {
             .playlist_sort_draft
             .as_ref()
             .is_some_and(|draft| draft.inflight_rev.is_some())
+        {
+            return;
+        }
+        if self
+            .playlist_drag
+            .as_ref()
+            .is_some_and(|drag| drag.moved && drag.playlist_id == playlist_id)
         {
             return;
         }
@@ -2387,86 +2296,15 @@ impl MusicApp {
         if let Some(playlist) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
             playlist.track_ids = ids;
         }
+        self.playlist_sort_draft = None;
+        self.playlist_drag = None;
         log::info("歌单排序同步失败，已还原到上次同步顺序");
-        cx.notify();
-    }
-
-    /// 点击「完成」或按 Esc：已同步时直接退出；仍有保存任务时等同步完成再退出；
-    /// 已失败时打开确认弹窗，由用户选择重试保存或放弃修改还原，不再暗中重试。
-    pub(super) fn finish_playlist_sort_mode(&mut self, cx: &mut Context<Self>) {
-        if self.playlist_drag.is_some() {
-            self.cancel_playlist_drag_restore(cx);
-        }
-        let Some((state, inflight, playlist_id)) = self
-            .playlist_sort_draft
-            .as_ref()
-            .map(|draft| {
-                (
-                    draft.sync.clone(),
-                    draft.inflight_rev.is_some(),
-                    draft.playlist_id.clone(),
-                )
-            })
-        else {
-            return;
-        };
-        match state {
-            PlaylistSortSyncState::Synced => {
-                self.playlist_sort_draft = None;
-                self.playlist_drag = None;
-                log::info("完成歌单排序");
-                cx.notify();
-            }
-            PlaylistSortSyncState::Pending | PlaylistSortSyncState::Saving => {
-                if let Some(draft) = self.playlist_sort_draft.as_mut() {
-                    draft.exit_after_sync = true;
-                }
-                if !inflight {
-                    self.start_playlist_sort_save(cx);
-                }
-                log::info("完成歌单排序：等待自动同步完成");
-                cx.notify();
-            }
-            PlaylistSortSyncState::Failed(_) => {
-                self.open_playlist_sort_unsaved_modal(&playlist_id, cx);
-            }
-        }
-    }
-
-    fn open_playlist_sort_unsaved_modal(&mut self, playlist_id: &str, cx: &mut Context<Self>) {
-        let name = self
-            .playlists
-            .iter()
-            .find(|playlist| playlist.id == playlist_id)
-            .map(|playlist| playlist.name.clone())
-            .unwrap_or_else(|| "当前歌单".to_string());
-        self.open_choice_modal(
-            ChoiceModal {
-                title: "排序尚未保存".into(),
-                message: format!(
-                    "歌单《{name}》的排序还没有同步到服务器。可以重试保存，或放弃本次修改并还原到上次已同步的顺序。"
-                ),
-                choices: vec![
-                    ChoiceItem {
-                        label: "继续编辑".into(),
-                        style: ChoiceStyle::Secondary,
-                        action: ChoiceAction::Close,
-                    },
-                    ChoiceItem {
-                        label: "还原并退出".into(),
-                        style: ChoiceStyle::Danger,
-                        action: ChoiceAction::RollbackPlaylistSortAndFinish,
-                    },
-                    ChoiceItem {
-                        label: "重试保存".into(),
-                        style: ChoiceStyle::Primary,
-                        action: ChoiceAction::RetryPlaylistSortAndFinish,
-                    },
-                ],
-                busy: false,
-            },
+        self.show_toast(
+            NoticeKind::Info,
+            "已还原为上次同步的排序",
             cx,
         );
+        cx.notify();
     }
 
     /// 切换页面或离开歌单详情时调用：不丢失尚未同步的顺序，转入后台同步并在完成后清理草稿。
@@ -2505,13 +2343,16 @@ impl MusicApp {
 
     fn maybe_finish_playlist_sort_after_sync(&mut self, cx: &mut Context<Self>) {
         let should_clear = self.playlist_sort_draft.as_ref().is_some_and(|draft| {
+            let still_dragging = self.playlist_drag.as_ref().is_some_and(|drag| {
+                drag.moved && drag.playlist_id == draft.playlist_id
+            });
             draft.sync == PlaylistSortSyncState::Synced
-                && (draft.exit_after_sync || !self.is_playlist_detail_open(&draft.playlist_id))
+                && draft.ids == draft.confirmed_ids
+                && !still_dragging
         });
         if should_clear {
             self.playlist_sort_draft = None;
-            self.playlist_drag = None;
-            log::info("歌单排序已同步，退出排序编辑态");
+            log::info("歌单排序已同步，清理排序草稿");
             cx.notify();
         }
     }
@@ -2546,10 +2387,31 @@ impl MusicApp {
                     log::info(format!("歌单排序已自动同步：《{}》", playlist_name));
                     return;
                 }
+                let dragging_this = self.playlist_drag.as_ref().is_some_and(|drag| {
+                    drag.moved && drag.playlist_id == playlist_id
+                });
                 let needs_more = self
                     .playlist_sort_draft
                     .as_mut()
-                    .map(|draft| draft.record_save_success(server_ids, rev))
+                    .map(|draft| {
+                        if dragging_this {
+                            // 拖拽进行中收到上一版保存结果：只确认服务端版本，保留当前预览顺序，
+                            // 等松手后再按最新顺序继续保存。
+                            draft.confirmed_ids = server_ids;
+                            draft.confirmed_rev = rev;
+                            draft.inflight_rev = None;
+                            draft.retry_left = 1;
+                            if draft.rev > rev || draft.ids != draft.confirmed_ids {
+                                draft.sync = PlaylistSortSyncState::Pending;
+                                true
+                            } else {
+                                draft.sync = PlaylistSortSyncState::Synced;
+                                false
+                            }
+                        } else {
+                            draft.record_save_success(server_ids, rev)
+                        }
+                    })
                     .unwrap_or(false);
                 if needs_more {
                     log::info(format!(

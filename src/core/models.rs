@@ -112,7 +112,7 @@ pub enum PlaylistSortMode {
 impl PlaylistSortMode {
     pub fn label(self) -> &'static str {
         match self {
-            PlaylistSortMode::Manual => "手动排序",
+            PlaylistSortMode::Manual => "自定义排序",
             PlaylistSortMode::Title => "按歌名排序",
             PlaylistSortMode::Artist => "按歌手排序",
             PlaylistSortMode::Album => "按专辑排序",
@@ -121,7 +121,7 @@ impl PlaylistSortMode {
 
     pub fn short_label(self) -> &'static str {
         match self {
-            PlaylistSortMode::Manual => "手动",
+            PlaylistSortMode::Manual => "自定义",
             PlaylistSortMode::Title => "歌名",
             PlaylistSortMode::Artist => "歌手",
             PlaylistSortMode::Album => "专辑",

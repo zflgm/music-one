@@ -38,7 +38,7 @@ pub struct AppConfig {
     pub show_track_tech_ids: bool,
     /// 单曲下载目录；None 表示使用默认目录 `%USERPROFILE%\Music\Music One`。
     pub download_dir: Option<String>,
-    /// 各歌单的本地展示排序方式；只保存非手动模式，未出现的歌单默认手动排序。
+    /// 各歌单的本地展示排序方式；只保存非自定义模式，未出现的歌单默认自定义排序。
     #[serde(default)]
     pub playlist_sort_modes: BTreeMap<String, PlaylistSortMode>,
 }

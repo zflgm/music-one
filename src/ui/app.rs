@@ -271,9 +271,11 @@ pub struct MusicApp {
     progress_hold: Option<ProgressHold>,
     /// 音量拖动时上一次向播放内核发送预览音量的时间。
     volume_preview_last_at: Option<Instant>,
-    /// 歌单排序编辑态的手动拖拽状态。
+    /// 歌单自定义排序的拖拽状态（不进入独立编辑态，松手即自动保存）。
     playlist_drag: Option<PlaylistDragUi>,
     next_playlist_drag_id: u64,
+    /// 拖拽结束后短暂抑制同一行的 click，避免松手时误触播放。
+    suppress_playlist_click_until: Option<Instant>,
     /// 歌单排序列表滚动句柄与视口边界，用于拖拽时实时定位与边缘自动滚动。
     playlist_sort_scroll: UniformListScrollHandle,
     playlist_sort_list_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -484,6 +486,7 @@ impl MusicApp {
             volume_preview_last_at: None,
             playlist_drag: None,
             next_playlist_drag_id: 0,
+            suppress_playlist_click_until: None,
             playlist_sort_scroll: UniformListScrollHandle::new(),
             playlist_sort_list_bounds,
             worker_busy: None,
@@ -671,14 +674,6 @@ impl MusicApp {
                 || self.playlist_sort_menu.is_some()
             {
                 self.close_context_menu(cx);
-                return true;
-            }
-            if self
-                .playlist_sort_draft
-                .as_ref()
-                .is_some_and(|draft| self.is_playlist_detail_open(&draft.playlist_id))
-            {
-                self.finish_playlist_sort_mode(cx);
                 return true;
             }
         }
