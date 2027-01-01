@@ -48,18 +48,22 @@ mod lyrics_panel;
 mod mini_player;
 mod overlays;
 mod player_bar;
+mod playlist_drag;
 mod search_box;
 mod settings;
 mod settings_form;
 mod sidebar;
+mod slider;
 mod text_input;
 mod views;
 
 use overlays::{
     ContextMenuState, GlobalNotice, ModalState, PlaylistOp, PlaylistOpResult, PlaylistSortDraft,
 };
+use playlist_drag::PlaylistDragUi;
 use search_box::SearchBox;
 use settings_form::SettingsForm;
+use slider::{ProgressHold, SliderDragState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DetailView {
@@ -257,6 +261,19 @@ pub struct MusicApp {
     /// 播放进度条与音量条的窗口内边界，用于点击定位跳转/调节音量。
     progress_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     volume_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// 迷你播放器进度条的独立边界，避免与主播放条互相覆盖。
+    mini_progress_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// 当前正在拖动的滑块（进度 / 迷你进度 / 音量）。
+    slider_drag: Option<SliderDragState>,
+    /// 进度条松手 seek 后的短暂显示保持，避免内核回传旧位置造成滑块回弹。
+    progress_hold: Option<ProgressHold>,
+    /// 音量拖动时上一次向播放内核发送预览音量的时间。
+    volume_preview_last_at: Option<Instant>,
+    /// 歌单排序编辑态的手动拖拽状态。
+    playlist_drag: Option<PlaylistDragUi>,
+    /// 歌单排序列表滚动句柄与视口边界，用于拖拽时实时定位与边缘自动滚动。
+    playlist_sort_scroll: UniformListScrollHandle,
+    playlist_sort_list_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     worker_busy: Option<Operation>,
     sync_progress: Option<SyncProgress>,
     notice: Option<SettingsNotice>,
@@ -376,6 +393,8 @@ impl MusicApp {
         let field_bounds = std::array::from_fn(|_| Rc::new(RefCell::new(None)));
         let progress_bounds = Rc::new(RefCell::new(None));
         let volume_bounds = Rc::new(RefCell::new(None));
+        let mini_progress_bounds = Rc::new(RefCell::new(None));
+        let playlist_sort_list_bounds = Rc::new(RefCell::new(None));
         let engine: Box<dyn PlaybackEngine> = match MpvEngine::new(config.volume) {
             Ok(engine) => {
                 log::info("libmpv 播放内核初始化完成（ao=wasapi, vo=null）");
@@ -452,6 +471,13 @@ impl MusicApp {
             scrobble_sent_for: None,
             progress_bounds,
             volume_bounds,
+            mini_progress_bounds,
+            slider_drag: None,
+            progress_hold: None,
+            volume_preview_last_at: None,
+            playlist_drag: None,
+            playlist_sort_scroll: UniformListScrollHandle::new(),
+            playlist_sort_list_bounds,
             worker_busy: None,
             sync_progress: None,
             notice,
@@ -521,8 +547,13 @@ impl MusicApp {
         self._bounds_sub = Some(bounds_sub);
 
         self._activation_sub = Some(cx.observe_window_activation(window, |app, window, cx| {
-            if window.is_window_active() && app.active_view == NavView::Playlists {
-                app.refresh_playlists_for_current_page(cx);
+            if window.is_window_active() {
+                if app.active_view == NavView::Playlists {
+                    app.refresh_playlists_for_current_page(cx);
+                }
+            } else {
+                // 窗口失焦时系统可能不再派发鼠标松开事件，主动收尾避免控件或排序拖拽卡住。
+                app.finish_active_drags(cx);
             }
         }));
 
@@ -616,6 +647,10 @@ impl MusicApp {
         let shift = modifiers.shift;
 
         if key == "escape" {
+            if self.playlist_drag.is_some() {
+                self.cancel_playlist_drag_restore(cx);
+                return true;
+            }
             if self.modal.is_some() {
                 self.close_modal(window, cx);
                 return true;
@@ -623,6 +658,14 @@ impl MusicApp {
             if self.context_menu.is_some() {
                 self.context_menu = None;
                 cx.notify();
+                return true;
+            }
+            if self
+                .playlist_sort_draft
+                .as_ref()
+                .is_some_and(|draft| self.is_playlist_detail_open(&draft.playlist_id))
+            {
+                self.finish_playlist_sort_mode(cx);
                 return true;
             }
         }
@@ -723,6 +766,11 @@ impl MusicApp {
     }
 
     pub(super) fn toggle_mini_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 切换窗口形态时清理任何进行中的拖拽，避免旧坐标/旧悬停状态残留。
+        self.finish_slider_drag(cx);
+        self.cancel_playlist_drag_restore(cx);
+        self.progress_hold = None;
+        self.volume_preview_last_at = None;
         if self.mini_mode {
             self.mini_mode = false;
             platform::set_always_on_top(false);
@@ -942,10 +990,10 @@ impl MusicApp {
     pub(super) fn set_view(&mut self, view: NavView, cx: &mut Context<Self>) {
         let had_search = self.search_box.is_active() || self.search_focused;
         let changed = self.active_view != view || self.detail.is_some() || had_search;
+        self.leave_playlist_sort_on_navigation(cx);
         self.active_view = view;
         self.detail = None;
         self.context_menu = None;
-        self.playlist_sort_draft = None;
         self.clear_search();
         if changed {
             log::info(format!("切换页面：{}", view.title()));
@@ -1026,10 +1074,10 @@ impl MusicApp {
         view: NavView,
         cx: &mut Context<Self>,
     ) {
+        self.leave_playlist_sort_on_navigation(cx);
         self.active_view = view;
         self.detail = Some(detail.clone());
         self.context_menu = None;
-        self.playlist_sort_draft = None;
         self.clear_search();
         log::info(format!("打开{}详情", view.title()));
         cx.notify();
@@ -1043,7 +1091,7 @@ impl MusicApp {
     pub(super) fn close_detail(&mut self, cx: &mut Context<Self>) {
         if self.detail.take().is_some() {
             self.context_menu = None;
-            self.playlist_sort_draft = None;
+            self.leave_playlist_sort_on_navigation(cx);
             cx.notify();
             if self.active_view == NavView::Playlists {
                 self.auto_refresh_playlists(cx);
@@ -1567,6 +1615,7 @@ impl Render for MusicApp {
         };
         let player_bar = self.render_player_bar(cx, &state);
         let overlays = self.render_overlays(cx);
+        let playlist_drag_overlay = self.render_playlist_drag_overlay();
 
         div()
             .id("app-root")
@@ -1601,6 +1650,8 @@ impl Render for MusicApp {
             )
             .child(player_bar)
             .children(overlays)
+            .children(playlist_drag_overlay)
+            .child(slider::window_drag_mouse_listeners(cx))
             .into_any_element()
     }
 }

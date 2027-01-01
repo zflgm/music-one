@@ -44,11 +44,37 @@ pub(super) struct ContextMenuState {
     pub playlist_remove: Option<(String, usize)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PlaylistSortSyncState {
+    Synced,
+    Pending,
+    Saving,
+    Failed(String),
+}
+
+impl PlaylistSortSyncState {
+    pub(super) fn status_text(&self) -> &'static str {
+        match self {
+            PlaylistSortSyncState::Synced => "已同步",
+            PlaylistSortSyncState::Pending => "保存中…",
+            PlaylistSortSyncState::Saving => "保存中…",
+            PlaylistSortSyncState::Failed(_) => "同步失败",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct PlaylistSortDraft {
     pub playlist_id: String,
     pub ids: Vec<String>,
-    pub saving: bool,
+    pub confirmed_ids: Vec<String>,
+    pub rev: u64,
+    pub confirmed_rev: u64,
+    pub inflight_rev: Option<u64>,
+    pub sync: PlaylistSortSyncState,
+    pub schedule_seq: u64,
+    pub retry_left: u8,
+    pub exit_after_sync: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +211,7 @@ pub(crate) enum PlaylistOp {
         playlist_id: String,
         playlist_name: String,
         song_ids: Vec<String>,
+        rev: u64,
     },
     RefreshList {
         manual: bool,
@@ -1565,8 +1592,19 @@ impl MusicApp {
 
     // ---------- 歌单排序编辑态 ----------
 
+    pub(super) fn is_playlist_detail_open(&self, playlist_id: &str) -> bool {
+        self.active_view == NavView::Playlists
+            && matches!(&self.detail, Some(DetailView::Playlist(id)) if id == playlist_id)
+    }
+
     pub(super) fn enter_playlist_sort_mode(&mut self, playlist_id: &str, cx: &mut Context<Self>) {
         if self.playlist_write_busy {
+            return;
+        }
+        if let Some(existing) = &self.playlist_sort_draft {
+            if existing.playlist_id != playlist_id {
+                self.show_toast(NoticeKind::Info, "上一个歌单正在同步排序，请稍候", cx);
+            }
             return;
         }
         let Some(playlist) = self
@@ -1581,100 +1619,414 @@ impl MusicApp {
             self.show_toast(NoticeKind::Info, "歌单至少要有 2 首歌才能排序", cx);
             return;
         }
+        let confirmed_ids = playlist.track_ids;
         self.playlist_sort_draft = Some(PlaylistSortDraft {
             playlist_id: playlist.id,
-            ids: playlist.track_ids,
-            saving: false,
+            ids: confirmed_ids.clone(),
+            confirmed_ids,
+            rev: 0,
+            confirmed_rev: 0,
+            inflight_rev: None,
+            sync: PlaylistSortSyncState::Synced,
+            schedule_seq: 0,
+            retry_left: 0,
+            exit_after_sync: false,
         });
+        self.playlist_drag = None;
         self.context_menu = None;
         log::info("进入歌单排序编辑态");
         cx.notify();
     }
 
-    pub(super) fn cancel_playlist_sort_mode(&mut self, cx: &mut Context<Self>) {
+    /// 拖动落位后调用：本地顺序立即生效，稍后自动同步到后端。
+    pub(super) fn mark_playlist_sort_changed(&mut self, cx: &mut Context<Self>) {
+        let Some((playlist_id, ids, seq)) = ({
+            let Some(draft) = self.playlist_sort_draft.as_mut() else {
+                return;
+            };
+            draft.rev = draft.rev.wrapping_add(1);
+            draft.sync = PlaylistSortSyncState::Pending;
+            draft.retry_left = 1;
+            draft.exit_after_sync = false;
+            draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
+            Some((draft.playlist_id.clone(), draft.ids.clone(), draft.schedule_seq))
+        }) else {
+            return;
+        };
+        if let Some(playlist) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            playlist.track_ids = ids;
+        }
+        log::info("歌单排序已调整，准备自动同步");
+        self.schedule_playlist_sort_flush(playlist_id, seq, 350, cx);
+        cx.notify();
+    }
+
+    fn schedule_playlist_sort_flush(
+        &mut self,
+        playlist_id: String,
+        seq: u64,
+        delay_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let should_flush = app.playlist_sort_draft.as_ref().is_some_and(|draft| {
+                    draft.playlist_id == playlist_id
+                        && draft.schedule_seq == seq
+                        && draft.inflight_rev.is_none()
+                        && draft.sync == PlaylistSortSyncState::Pending
+                });
+                if should_flush {
+                    app.start_playlist_sort_save(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_playlist_sort_save(&mut self, cx: &mut Context<Self>) {
+        let Some((playlist_id, rev, ids, needs_sync)) = self.playlist_sort_draft.as_ref().map(|draft| {
+            (
+                draft.playlist_id.clone(),
+                draft.rev,
+                draft.ids.clone(),
+                draft.ids != draft.confirmed_ids,
+            )
+        }) else {
+            return;
+        };
         if self
             .playlist_sort_draft
             .as_ref()
-            .is_some_and(|draft| draft.saving)
+            .is_some_and(|draft| draft.inflight_rev.is_some())
         {
             return;
         }
-        if self.playlist_sort_draft.take().is_some() {
-            log::info("取消歌单排序（还原原顺序）");
+        if !needs_sync {
+            if let Some(draft) = self.playlist_sort_draft.as_mut() {
+                draft.confirmed_rev = draft.rev;
+                draft.ids = draft.confirmed_ids.clone();
+                draft.sync = PlaylistSortSyncState::Synced;
+            }
+            self.maybe_finish_playlist_sort_after_sync(cx);
             cx.notify();
-        }
-    }
-
-    pub(super) fn playlist_sort_move(
-        &mut self,
-        position: usize,
-        delta: isize,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(draft) = self.playlist_sort_draft.as_mut() else {
-            return;
-        };
-        if draft.saving {
-            return;
-        }
-        let target = position as isize + delta;
-        if target < 0 || target as usize >= draft.ids.len() {
-            return;
-        }
-        draft.ids.swap(position, target as usize);
-        cx.notify();
-    }
-
-    pub(super) fn playlist_sort_drop(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        let Some(draft) = self.playlist_sort_draft.as_mut() else {
-            return;
-        };
-        if draft.saving || from >= draft.ids.len() || to >= draft.ids.len() || from == to {
-            return;
-        }
-        let item = draft.ids.remove(from);
-        draft.ids.insert(to, item);
-        cx.notify();
-    }
-
-    pub(super) fn save_playlist_sort(&mut self, cx: &mut Context<Self>) {
-        if self.playlist_write_busy {
-            return;
-        }
-        let Some(draft) = self.playlist_sort_draft.as_ref() else {
-            return;
-        };
-        if draft.saving {
             return;
         }
         let Some(playlist) = self
             .playlists
             .iter()
-            .find(|playlist| playlist.id == draft.playlist_id)
+            .find(|playlist| playlist.id == playlist_id)
             .cloned()
         else {
+            self.playlist_sort_draft = None;
+            cx.notify();
             return;
         };
-        let song_ids = draft.ids.clone();
-        if song_ids == playlist.track_ids {
-            self.playlist_sort_draft = None;
-            self.show_toast(NoticeKind::Info, "歌单顺序没有变化", cx);
-            cx.notify();
+        if self.playlist_write_busy {
+            let seq = if let Some(draft) = self.playlist_sort_draft.as_mut() {
+                draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
+                draft.schedule_seq
+            } else {
+                return;
+            };
+            self.schedule_playlist_sort_flush(playlist_id, seq, 160, cx);
             return;
         }
         let op = PlaylistOp::Reorder {
-            playlist_id: playlist.id.clone(),
+            playlist_id: playlist_id.clone(),
             playlist_name: playlist.name.clone(),
-            song_ids,
+            song_ids: ids,
+            rev,
         };
         if let Some(draft) = self.playlist_sort_draft.as_mut() {
-            draft.saving = true;
+            draft.sync = PlaylistSortSyncState::Saving;
+            draft.inflight_rev = Some(rev);
         }
         if self.spawn_playlist_op(op, cx) {
             self.playlist_write_busy = true;
-            log::info(format!("保存歌单排序：《{}》", playlist.name));
+            log::info(format!("自动保存歌单排序：《{}》", playlist.name));
         } else if let Some(draft) = self.playlist_sort_draft.as_mut() {
-            draft.saving = false;
+            draft.inflight_rev = None;
+            draft.sync = PlaylistSortSyncState::Failed("无法启动保存任务".into());
+            draft.exit_after_sync = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn retry_playlist_sort_save(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.playlist_sort_draft.as_mut() else {
+            return;
+        };
+        if draft.inflight_rev.is_some() {
+            return;
+        }
+        draft.sync = PlaylistSortSyncState::Pending;
+        draft.retry_left = 1;
+        draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
+        self.start_playlist_sort_save(cx);
+    }
+
+    pub(super) fn rollback_playlist_sort(&mut self, cx: &mut Context<Self>) {
+        let Some((playlist_id, ids)) = ({
+            let Some(draft) = self.playlist_sort_draft.as_mut() else {
+                return;
+            };
+            if draft.inflight_rev.is_some() {
+                return;
+            }
+            draft.ids = draft.confirmed_ids.clone();
+            draft.rev = draft.confirmed_rev;
+            draft.sync = PlaylistSortSyncState::Synced;
+            draft.exit_after_sync = false;
+            draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
+            Some((draft.playlist_id.clone(), draft.ids.clone()))
+        }) else {
+            return;
+        };
+        if let Some(playlist) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            playlist.track_ids = ids;
+        }
+        log::info("歌单排序同步失败，已还原到上次同步顺序");
+        cx.notify();
+    }
+
+    /// 点击「完成」或按 Esc：已同步时直接退出；仍有保存任务时等同步完成再退出。
+    pub(super) fn finish_playlist_sort_mode(&mut self, cx: &mut Context<Self>) {
+        if self.playlist_drag.is_some() {
+            self.cancel_playlist_drag_restore(cx);
+        }
+        let Some((state, inflight)) = self
+            .playlist_sort_draft
+            .as_ref()
+            .map(|draft| (draft.sync.clone(), draft.inflight_rev.is_some()))
+        else {
+            return;
+        };
+        match state {
+            PlaylistSortSyncState::Synced => {
+                self.playlist_sort_draft = None;
+                self.playlist_drag = None;
+                log::info("完成歌单排序");
+                cx.notify();
+            }
+            PlaylistSortSyncState::Pending
+            | PlaylistSortSyncState::Saving
+            | PlaylistSortSyncState::Failed(_) => {
+                if let Some(draft) = self.playlist_sort_draft.as_mut() {
+                    draft.exit_after_sync = true;
+                    if matches!(state, PlaylistSortSyncState::Failed(_)) {
+                        draft.retry_left = 1;
+                        draft.sync = PlaylistSortSyncState::Pending;
+                        draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
+                    }
+                }
+                if !inflight {
+                    self.start_playlist_sort_save(cx);
+                }
+                log::info("完成歌单排序：等待自动同步完成");
+                cx.notify();
+            }
+        }
+    }
+
+    /// 切换页面或离开歌单详情时调用：不丢失尚未同步的顺序，转入后台同步并在完成后清理草稿。
+    pub(super) fn leave_playlist_sort_on_navigation(&mut self, cx: &mut Context<Self>) {
+        if self.playlist_sort_draft.is_none() {
+            return;
+        }
+        if self.playlist_drag.is_some() {
+            self.cancel_playlist_drag_restore(cx);
+        }
+        let Some((clean, inflight)) = self.playlist_sort_draft.as_ref().map(|draft| {
+            (
+                draft.sync == PlaylistSortSyncState::Synced
+                    || draft.ids == draft.confirmed_ids,
+                draft.inflight_rev.is_some(),
+            )
+        }) else {
+            return;
+        };
+        if clean && !inflight {
+            self.playlist_sort_draft = None;
+            return;
+        }
+        if let Some(draft) = self.playlist_sort_draft.as_mut() {
+            draft.exit_after_sync = true;
+            if !inflight {
+                draft.sync = PlaylistSortSyncState::Pending;
+                draft.retry_left = 1;
+                draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
+            }
+        }
+        if !inflight {
+            self.start_playlist_sort_save(cx);
+        }
+    }
+
+    fn maybe_finish_playlist_sort_after_sync(&mut self, cx: &mut Context<Self>) {
+        let should_clear = self.playlist_sort_draft.as_ref().is_some_and(|draft| {
+            draft.sync == PlaylistSortSyncState::Synced
+                && (draft.exit_after_sync || !self.is_playlist_detail_open(&draft.playlist_id))
+        });
+        if should_clear {
+            self.playlist_sort_draft = None;
+            self.playlist_drag = None;
+            log::info("歌单排序已同步，退出排序编辑态");
+            cx.notify();
+        }
+    }
+
+    fn handle_playlist_sort_finished(
+        &mut self,
+        playlist_id: String,
+        playlist_name: String,
+        rev: u64,
+        result: Result<PlaylistOpResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(PlaylistOpResult::Updated(detail)) if detail.id == playlist_id => {
+                let server_ids = detail.track_ids.clone();
+                let optimistic_ids = self
+                    .playlist_sort_draft
+                    .as_ref()
+                    .filter(|draft| draft.playlist_id == playlist_id && draft.rev > rev)
+                    .map(|draft| draft.ids.clone());
+                self.apply_playlist_detail(detail, cx);
+                if let Some(ids) = optimistic_ids {
+                    if let Some(playlist) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                        playlist.track_ids = ids;
+                    }
+                }
+                if !self
+                    .playlist_sort_draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.playlist_id == playlist_id)
+                {
+                    log::info(format!("歌单排序已自动同步：《{}》", playlist_name));
+                    return;
+                }
+                let needs_more = {
+                    let draft = self.playlist_sort_draft.as_mut().unwrap();
+                    draft.confirmed_ids = server_ids;
+                    draft.confirmed_rev = rev;
+                    draft.inflight_rev = None;
+                    draft.retry_left = 1;
+                    draft.rev > rev
+                };
+                if needs_more {
+                    if let Some(draft) = self.playlist_sort_draft.as_mut() {
+                        draft.sync = PlaylistSortSyncState::Pending;
+                    }
+                    log::info(format!(
+                        "歌单排序已同步一版，继续保存最新顺序：《{}》",
+                        playlist_name
+                    ));
+                    self.start_playlist_sort_save(cx);
+                } else {
+                    if let Some(draft) = self.playlist_sort_draft.as_mut() {
+                        draft.ids = draft.confirmed_ids.clone();
+                        draft.sync = PlaylistSortSyncState::Synced;
+                    }
+                    log::info(format!("歌单排序已自动同步：《{}》", playlist_name));
+                    self.maybe_finish_playlist_sort_after_sync(cx);
+                }
+            }
+            Ok(_) => self.handle_playlist_sort_failure(
+                playlist_id,
+                playlist_name,
+                "服务器返回了意外的结果".into(),
+                cx,
+            ),
+            Err(message) => {
+                self.handle_playlist_sort_failure(playlist_id, playlist_name, message, cx)
+            }
+        }
+    }
+
+    fn handle_playlist_sort_failure(
+        &mut self,
+        playlist_id: String,
+        playlist_name: String,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .playlist_sort_draft
+            .as_ref()
+            .is_some_and(|draft| draft.playlist_id == playlist_id)
+        {
+            log::warn(format!("歌单排序同步失败：《{}》：{}", playlist_name, message));
+            self.show_toast(NoticeKind::Error, format!("歌单排序同步失败：{message}"), cx);
+            return;
+        }
+        let is_current = self.is_playlist_detail_open(&playlist_id);
+        let retry = {
+            let draft = self.playlist_sort_draft.as_mut().unwrap();
+            draft.inflight_rev = None;
+            if draft.retry_left > 0 {
+                draft.retry_left -= 1;
+                draft.sync = PlaylistSortSyncState::Pending;
+                draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
+                true
+            } else {
+                draft.sync = PlaylistSortSyncState::Failed(message.clone());
+                draft.exit_after_sync = false;
+                false
+            }
+        };
+        if retry {
+            let seq = self
+                .playlist_sort_draft
+                .as_ref()
+                .map(|draft| draft.schedule_seq)
+                .unwrap_or(0);
+            log::warn(format!(
+                "歌单排序自动保存失败，将重试一次：《{}》：{}",
+                playlist_name, message
+            ));
+            self.schedule_playlist_sort_flush(playlist_id, seq, 1000, cx);
+        } else {
+            log::warn(format!(
+                "歌单排序自动保存失败：《{}》：{}",
+                playlist_name, message
+            ));
+            if is_current {
+                self.show_toast(NoticeKind::Error, format!("歌单排序同步失败：{message}"), cx);
+            } else {
+                let confirmed = self
+                    .playlist_sort_draft
+                    .as_ref()
+                    .filter(|draft| draft.playlist_id == playlist_id)
+                    .map(|draft| draft.confirmed_ids.clone());
+                if let Some(ids) = confirmed {
+                    if let Some(playlist) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                        playlist.track_ids = ids.clone();
+                    }
+                    if let Ok(cache) = LibraryCache::open(&config::library_db_path()) {
+                        let playlist = Playlist {
+                            id: playlist_id.clone(),
+                            name: playlist_name.clone(),
+                            song_count: ids.len() as u32,
+                            source: SourceKind::Navidrome,
+                            track_ids: ids,
+                        };
+                        if let Err(error) = cache.save_playlist(&playlist) {
+                            log::warn(format!("回滚歌单缓存失败：{error:#}"));
+                        }
+                    }
+                }
+                self.playlist_sort_draft = None;
+                self.playlist_drag = None;
+                self.show_toast(
+                    NoticeKind::Error,
+                    format!("歌单排序同步失败，已还原：{message}"),
+                    cx,
+                );
+            }
         }
         cx.notify();
     }
@@ -1719,6 +2071,13 @@ impl MusicApp {
 
     fn refresh_single_playlist(&mut self, playlist_id: &str, manual: bool, cx: &mut Context<Self>) {
         if self.tracks_are_demo || self.navidrome_credentials().is_none() {
+            return;
+        }
+        if self
+            .playlist_sort_draft
+            .as_ref()
+            .is_some_and(|draft| draft.playlist_id == playlist_id)
+        {
             return;
         }
         if self.detail_refresh_inflight.as_deref() == Some(playlist_id) {
@@ -1945,34 +2304,11 @@ impl MusicApp {
             PlaylistOp::Reorder {
                 playlist_id,
                 playlist_name,
+                rev,
                 ..
             } => {
                 self.playlist_write_busy = false;
-                match result {
-                    Ok(PlaylistOpResult::Updated(detail)) => {
-                        self.apply_playlist_detail(detail, cx);
-                        if self
-                            .playlist_sort_draft
-                            .as_ref()
-                            .is_some_and(|draft| draft.playlist_id == playlist_id)
-                        {
-                            self.playlist_sort_draft = None;
-                        }
-                        log::info(format!("歌单排序已保存：《{}》", playlist_name));
-                        self.show_toast(
-                            NoticeKind::Success,
-                            format!("歌单顺序已保存：《{}》", playlist_name),
-                            cx,
-                        );
-                    }
-                    Ok(_) => task_failed = Some("服务器返回了意外的结果".into()),
-                    Err(message) => task_failed = Some(message),
-                }
-                if task_failed.is_some() {
-                    if let Some(draft) = self.playlist_sort_draft.as_mut() {
-                        draft.saving = false;
-                    }
-                }
+                self.handle_playlist_sort_finished(playlist_id, playlist_name, rev, result, cx);
             }
             PlaylistOp::RefreshList { manual } => {
                 self.list_refresh_busy = false;

@@ -5,42 +5,18 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, CursorStyle, Div, FontWeight, IntoElement, MouseButton, MouseDownEvent,
-    Render, Stateful, Window, div, prelude::*, px, rgb, uniform_list,
+    Stateful, canvas, div, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::core::clock;
 use crate::core::models::Playlist;
 use crate::ui::{icons, theme};
 
-use super::overlays::PlaylistSortDraft;
+use super::overlays::{PlaylistSortDraft, PlaylistSortSyncState};
+use super::playlist_drag::playlist_sort_placeholder_row;
 use super::{DetailView, MusicApp, NavView};
 
-const TRACK_ROW_HEIGHT: f32 = 44.0;
-
-#[derive(Clone)]
-struct PlaylistDrag {
-    from: usize,
-}
-
-struct DragGhost {
-    title: String,
-}
-
-impl Render for DragGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(12.))
-            .py(px(7.))
-            .rounded_lg()
-            .bg(rgb(theme::SURFACE_2()))
-            .border_1()
-            .border_color(rgb(theme::ACCENT()))
-            .shadow_lg()
-            .text_size(px(12.5))
-            .text_color(rgb(theme::TEXT()))
-            .child(self.title.clone())
-    }
-}
+pub(super) const TRACK_ROW_HEIGHT: f32 = 44.0;
 
 // ---------- 队列行内操作按钮 ----------
 
@@ -158,6 +134,7 @@ impl MusicApp {
     ) -> AnyElement {
         let count = indices.len();
         let indices = Arc::new(indices);
+        let is_playlist_detail = playlist_ctx.is_some();
         let playlist_ctx = playlist_ctx.map(Arc::new);
         let list = uniform_list(
             id,
@@ -388,6 +365,11 @@ impl MusicApp {
         )
         .flex_1()
         .min_h(px(0.));
+        let list = if is_playlist_detail {
+            list.track_scroll(&self.playlist_sort_scroll)
+        } else {
+            list
+        };
         list.into_any_element()
     }
 
@@ -955,36 +937,44 @@ impl MusicApp {
             .filter(|draft| draft.playlist_id == playlist.id)
             .cloned();
         let header_extra = if let Some(draft) = &sort_draft {
-            let saving = draft.saving || write_busy;
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
+            let failed = matches!(draft.sync, PlaylistSortSyncState::Failed(_));
+            let mut bar = div().flex().items_center().gap(px(6.));
+            bar = bar
+                .child(toolbar_button("playlist-add-songs", "添加歌曲".into(), false))
                 .child(
-                    toolbar_button("playlist-sort-cancel", "取消".into(), !saving)
-                        .when(!saving, |el| {
-                            el.on_click(cx.listener(|this, _event, _window, cx| {
-                                this.cancel_playlist_sort_mode(cx);
-                            }))
-                        }),
-                )
-                .child(
-                    toolbar_button(
-                        "playlist-sort-save",
-                        if draft.saving {
-                            "保存中…".into()
-                        } else {
-                            format!("保存排序（{} 首）", draft.ids.len())
+                    toolbar_button("playlist-sort", "完成".into(), true).on_click(cx.listener(
+                        |this, _event, _window, cx| {
+                            this.finish_playlist_sort_mode(cx);
                         },
-                        !saving,
+                    )),
+                );
+            if failed {
+                bar = bar
+                    .child(
+                        toolbar_button("playlist-sort-retry", "重试".into(), true).on_click(
+                            cx.listener(|this, _event, _window, cx| {
+                                this.retry_playlist_sort_save(cx);
+                            }),
+                        ),
                     )
-                    .when(!saving, |el| {
-                        el.on_click(cx.listener(|this, _event, _window, cx| {
-                            this.save_playlist_sort(cx);
-                        }))
-                    }),
-                )
-                .into_any_element()
+                    .child(
+                        toolbar_button("playlist-sort-rollback", "还原".into(), true).on_click(
+                            cx.listener(|this, _event, _window, cx| {
+                                this.rollback_playlist_sort(cx);
+                            }),
+                        ),
+                    );
+            } else {
+                bar = bar
+                    .child(toolbar_button(
+                        "playlist-refresh-one",
+                        if refreshing { "刷新中…".into() } else { "刷新".into() },
+                        false,
+                    ))
+                    .child(toolbar_button("playlist-rename", "重命名".into(), false))
+                    .child(toolbar_button("playlist-delete", "删除歌单".into(), false));
+            }
+            bar.into_any_element()
         } else {
             let can_sort = !write_busy && playlist.track_ids.len() >= 2;
             div()
@@ -1042,83 +1032,107 @@ impl MusicApp {
                 )
                 .into_any_element()
         };
+        let subtitle = if let Some(draft) = &sort_draft {
+            format!(
+                "{} 首歌曲 · 来自 Navidrome · {}",
+                playlist.track_ids.len(),
+                draft.sync.status_text()
+            )
+        } else {
+            format!("{} 首歌曲 · 来自 Navidrome", playlist.track_ids.len())
+        };
         let header = self.render_detail_header(
             None,
             playlist.name.clone(),
-            format!("{} 首歌曲 · 来自 Navidrome", playlist.track_ids.len()),
+            subtitle,
             icons::PLAYLIST,
             Some(header_extra),
             cx,
         );
-        let content = if let Some(draft) = sort_draft {
-            let mut column = div()
+        if let Some(draft) = sort_draft {
+            let body = div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
                 .px(px(12.))
-                .pt(px(6.));
-            column = column.child(
-                div()
-                    .mx(px(8.))
-                    .mb(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded_lg()
-                    .bg(rgb(theme::ACCENT_DIM()))
-                    .text_size(px(11.5))
-                    .text_color(rgb(theme::ACCENT_SOFT()))
-                    .child("排序编辑中：拖动左侧手柄，或点 ↑ / ↓ 调整曲目顺序；保存后同步到所有设备，取消会还原。"),
-            );
-            column = column
-                .child(Self::playlist_sort_header())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().child(Self::playlist_sort_header()))
+                        .child(
+                            div()
+                                .w(px(38.))
+                                .flex_none()
+                                .flex()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme::TEXT_MUTED()))
+                                .child("拖动"),
+                        ),
+                )
                 .child(self.render_playlist_sort_list(&playlist, &draft, cx));
-            column.into_any_element()
-        } else {
-            let lookup: HashMap<&str, usize> = self
-                .tracks
-                .iter()
-                .enumerate()
-                .map(|(index, track)| (track.id.as_str(), index))
-                .collect();
-            let mut indices = Vec::new();
-            let mut positions = Vec::new();
-            for (position, track_id) in playlist.track_ids.iter().enumerate() {
-                if let Some(&index) = lookup.get(track_id.as_str()) {
-                    indices.push(index);
-                    positions.push(position);
-                }
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .child(header)
+                .child(body)
+                .into_any_element();
+        }
+        let lookup: HashMap<&str, usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (track.id.as_str(), index))
+            .collect();
+        let mut indices = Vec::new();
+        let mut positions = Vec::new();
+        for (position, track_id) in playlist.track_ids.iter().enumerate() {
+            if let Some(&index) = lookup.get(track_id.as_str()) {
+                indices.push(index);
+                positions.push(position);
             }
-            if indices.is_empty() {
-                let text = if playlist.track_ids.is_empty() {
-                    "歌单里还没有歌曲，点右上角「添加歌曲」，或在歌曲列表右键「加入歌单…」。"
-                } else {
-                    "歌单里的歌曲暂未在当前曲库缓存中找到，点右上角「刷新」或到设置页同步曲库。"
-                };
-                self.render_empty_state(icons::PLAYLIST, "歌单里没有可播放的歌曲", text)
+        }
+        let content = if indices.is_empty() {
+            let text = if playlist.track_ids.is_empty() {
+                "歌单里还没有歌曲，点右上角「添加歌曲」，或在歌曲列表右键「加入歌单…」。"
             } else {
-                let header_inner = Self::track_header();
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .px(px(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(div().flex_1().child(header_inner))
-                            .child(div().w(px(38.)).flex_none().flex().justify_center().text_size(px(11.5)).text_color(rgb(theme::TEXT_MUTED())).child("操作")),
-                    )
-                    .child(self.render_track_list_with_playlist(
-                        "playlist-track-list",
-                        indices,
-                        Some((playlist.id.clone(), positions)),
-                        cx,
-                    ))
-                    .into_any_element()
-            }
+                "歌单里的歌曲暂未在当前曲库缓存中找到，点右上角「刷新」或到设置页同步曲库。"
+            };
+            self.render_empty_state(icons::PLAYLIST, "歌单里没有可播放的歌曲", text)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .px(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().child(Self::track_header()))
+                        .child(
+                            div()
+                                .w(px(38.))
+                                .flex_none()
+                                .flex()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme::TEXT_MUTED()))
+                                .child("操作"),
+                        ),
+                )
+                .child(self.render_track_list_with_playlist(
+                    "playlist-track-list",
+                    indices,
+                    Some((playlist.id.clone(), positions)),
+                    cx,
+                ))
+                .into_any_element()
         };
         let _ = write_busy;
         div()
@@ -1143,13 +1157,12 @@ impl MusicApp {
             .border_color(rgb(theme::BORDER()))
             .text_size(px(11.5))
             .text_color(rgb(theme::TEXT_MUTED()))
-            .child(div().w(px(24.)).child("拖"))
             .child(div().w(px(28.)).child("#"))
             .child(div().flex_1().child("歌曲"))
             .child(div().w(px(150.)).child("艺术家"))
             .child(div().w(px(190.)).child("专辑"))
-            .child(div().w(px(44.)).child("时长"))
-            .child(div().w(px(64.)).flex().justify_center().child("排序"))
+            .child(div().w(px(44.)).flex().justify_end().child("时长"))
+            .child(div().w(px(26.)).flex().justify_center().child("⋮⋮"))
             .into_any_element()
     }
 
@@ -1162,7 +1175,6 @@ impl MusicApp {
         let _ = playlist;
         let ids = Arc::new(draft.ids.clone());
         let count = ids.len();
-        let saving = draft.saving || self.playlist_write_busy;
         let lookup: Arc<HashMap<String, usize>> = Arc::new(
             self.tracks
                 .iter()
@@ -1170,13 +1182,23 @@ impl MusicApp {
                 .map(|(index, track)| (track.id.clone(), index))
                 .collect(),
         );
+        // 与普通歌单详情共用同一个列表 ID 与滚动手柄，进入/退出排序编辑态时保持滚动位置不跳动。
         let list = uniform_list(
-            "playlist-sort-list",
+            "playlist-track-list",
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let entity = cx.entity();
+                let drag_index = this
+                    .playlist_drag
+                    .as_ref()
+                    .filter(|drag| drag.moved)
+                    .map(|drag| drag.current_index);
                 let mut rows = Vec::with_capacity(range.len());
                 for local_index in range {
+                    if drag_index == Some(local_index) {
+                        rows.push(playlist_sort_placeholder_row(local_index));
+                        continue;
+                    }
                     let Some(track_id) = ids.get(local_index) else {
                         continue;
                     };
@@ -1201,15 +1223,8 @@ impl MusicApp {
                         .map(|track| track.duration_text())
                         .unwrap_or_default();
 
-                    let drag_title = title.clone();
-                    let drag_payload = PlaylistDrag { from: local_index };
-                    let drop_entity = entity.clone();
-                    let up_entity = entity.clone();
-                    let down_entity = entity.clone();
-                    let can_up = !saving && local_index > 0;
-                    let can_down = !saving && local_index + 1 < count;
-
-                    let mut row = div()
+                    let drag_entity = entity.clone();
+                    let row = div()
                         .id(("playlist-sort-row", local_index))
                         .w_full()
                         .h(px(TRACK_ROW_HEIGHT))
@@ -1218,32 +1233,16 @@ impl MusicApp {
                         .flex()
                         .items_center()
                         .gap(px(12.))
+                        .cursor(CursorStyle::OpenHand)
                         .bg(rgb(theme::BG()))
                         .hover(|style| style.bg(rgb(theme::ROW_HOVER())))
-                        .child(
-                            div()
-                                .id(("playlist-drag-handle", local_index))
-                                .w(px(24.))
-                                .h(px(32.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor(if saving {
-                                    CursorStyle::Arrow
-                                } else {
-                                    CursorStyle::PointingHand
-                                })
-                                .text_size(px(15.))
-                                .text_color(rgb(theme::TEXT_MUTED()))
-                                .hover(|style| style.text_color(rgb(theme::ACCENT_SOFT())))
-                                .child("⋮⋮")
-                                .when(!saving, |el| {
-                                    el.on_drag(drag_payload, move |_drag: &PlaylistDrag, _offset, _window, cx| {
-                                        let title = drag_title.clone();
-                                        cx.new(|_| DragGhost { title })
-                                    })
-                                }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |event: &MouseDownEvent, _window, cx| {
+                                drag_entity.update(cx, |this, cx| {
+                                    this.begin_playlist_drag(local_index, event, cx);
+                                });
+                            },
                         )
                         .child(
                             div()
@@ -1257,10 +1256,31 @@ impl MusicApp {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(13.))
-                                .text_color(rgb(theme::TEXT()))
-                                .child(title),
+                                .flex()
+                                .items_center()
+                                .gap(px(9.))
+                                .child(
+                                    div()
+                                        .size(px(26.))
+                                        .flex_none()
+                                        .rounded_lg()
+                                        .bg(rgb(theme::COVER_BG()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(13.))
+                                        .text_color(rgb(theme::ACCENT_SOFT()))
+                                        .child("⋮⋮"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(px(13.5))
+                                        .text_color(rgb(theme::TEXT()))
+                                        .child(title),
+                                ),
                         )
                         .child(
                             div()
@@ -1290,85 +1310,36 @@ impl MusicApp {
                                 .text_color(rgb(theme::TEXT_MUTED()))
                                 .child(duration),
                         )
-                        .child(
-                            div()
-                                .w(px(64.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .id(("playlist-sort-up", local_index))
-                                        .w(px(26.))
-                                        .h(px(26.))
-                                        .rounded(px(6.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(13.))
-                                        .text_color(rgb(if can_up {
-                                            theme::TEXT_SECONDARY()
-                                        } else {
-                                            theme::BORDER()
-                                        }))
-                                        .when(can_up, |el| {
-                                            el.cursor(CursorStyle::PointingHand)
-                                                .hover(|style| style.bg(rgb(theme::SURFACE_2())))
-                                                .on_click(move |_event, _window, cx| {
-                                                    up_entity.update(cx, |this, cx| {
-                                                        this.playlist_sort_move(local_index, -1, cx);
-                                                    });
-                                                    cx.stop_propagation();
-                                                })
-                                        })
-                                        .child("↑"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("playlist-sort-down", local_index))
-                                        .w(px(26.))
-                                        .h(px(26.))
-                                        .rounded(px(6.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(13.))
-                                        .text_color(rgb(if can_down {
-                                            theme::TEXT_SECONDARY()
-                                        } else {
-                                            theme::BORDER()
-                                        }))
-                                        .when(can_down, |el| {
-                                            el.cursor(CursorStyle::PointingHand)
-                                                .hover(|style| style.bg(rgb(theme::SURFACE_2())))
-                                                .on_click(move |_event, _window, cx| {
-                                                    down_entity.update(cx, |this, cx| {
-                                                        this.playlist_sort_move(local_index, 1, cx);
-                                                    });
-                                                    cx.stop_propagation();
-                                                })
-                                        })
-                                        .child("↓"),
-                                ),
-                        );
-                    if !saving {
-                        row = row.on_drop::<PlaylistDrag>(move |drag, _window, cx| {
-                            let from = drag.from;
-                            drop_entity.update(cx, |this, cx| {
-                                this.playlist_sort_drop(from, local_index, cx);
-                            });
-                        });
-                    }
-                    rows.push(row);
+                        .child(div().w(px(26.)).h(px(26.)).flex_none())
+                        .child(div().w(px(26.)).h(px(26.)).flex_none());
+                    rows.push(row.into_any_element());
                 }
                 rows
             }),
         )
+        .track_scroll(&self.playlist_sort_scroll)
         .flex_1()
         .min_h(px(0.));
-        list.into_any_element()
+        let bounds_cell = self.playlist_sort_list_bounds.clone();
+        let bounds_canvas = canvas(
+            |_, _, _| {},
+            move |bounds, _, _, _| {
+                *bounds_cell.borrow_mut() = Some(bounds);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(bounds_canvas)
+            .child(list)
+            .into_any_element()
     }
 
     // ---------- 收藏 ----------

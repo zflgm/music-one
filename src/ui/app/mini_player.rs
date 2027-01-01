@@ -1,10 +1,9 @@
 //! 迷你模式（Batch 5）：约 420×150 的紧凑播放条，隐藏侧栏/列表/歌词，窗口置顶。
 //! 支持封面、歌曲信息、收藏、上一首/播放暂停/下一首、进度跳转与退出迷你模式。
 
-use gpui::{
-    AnyElement, Context, MouseButton, IntoElement, div, canvas, prelude::*, px, rgb,
-};
+use gpui::{AnyElement, Context, IntoElement, div, prelude::*, px, rgb};
 
+use super::slider::{self, SliderKind};
 use super::{MusicApp, theme};
 use crate::{player::PlayerState, ui::icons};
 
@@ -140,6 +139,7 @@ impl MusicApp {
 
         div()
             .id("mini-player-root")
+            .relative()
             .flex()
             .flex_col()
             .justify_center()
@@ -149,6 +149,7 @@ impl MusicApp {
             .font_family("Microsoft YaHei")
             .child(top)
             .child(progress_row)
+            .child(slider::window_drag_mouse_listeners(cx))
             .into_any_element()
     }
 
@@ -157,42 +158,27 @@ impl MusicApp {
         state: &PlayerState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let duration = state.duration_secs.max(0.0);
-        let position = state.position_secs.clamp(0.0, duration.max(0.0));
-        let ratio = if duration > 0.0 {
-            (position / duration).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        let progress_bounds = self.progress_bounds.clone();
-        let progress_canvas = canvas(
-            |_, _, _| {},
-            move |bounds, _, _, _| {
-                *progress_bounds.borrow_mut() = Some(bounds);
-            },
-        )
-        .size_full();
-        let track_bg = div()
-            .absolute()
-            .left(px(0.))
-            .top(px(3.))
-            .w_full()
-            .h(px(4.))
-            .rounded_full()
-            .bg(rgb(theme::PROGRESS_TRACK()));
-        let fill = div()
-            .absolute()
-            .left(px(0.))
-            .top(px(3.))
-            .h(px(4.))
-            .w(gpui::relative(ratio))
-            .rounded_full()
-            .bg(rgb(theme::ACCENT()));
-
+        let (ratio, position, duration) = self.displayed_progress(state);
+        let dragging = self
+            .slider_drag
+            .is_some_and(|drag| drag.kind == SliderKind::MiniProgress);
         let time = |secs: f64| -> String {
             let total = secs.max(0.0).round() as u64;
             format!("{:02}:{:02}", total / 60, total % 60)
         };
+        let progress_slider = slider::slider_surface(
+            "mini-progress",
+            "mini-progress-slider",
+            SliderKind::MiniProgress,
+            ratio,
+            dragging,
+            theme::ACCENT(),
+            theme::ACCENT(),
+            self.mini_progress_bounds.clone(),
+            cx,
+        )
+        .flex_1()
+        .min_w(px(0.));
 
         div()
             .flex()
@@ -208,23 +194,7 @@ impl MusicApp {
                     .text_color(rgb(theme::TEXT_MUTED()))
                     .child(time(position)),
             )
-            .child(
-                div()
-                    .id("mini-progress")
-                    .flex_1()
-                    .h(px(16.))
-                    .relative()
-                    .cursor_pointer()
-                    .child(track_bg)
-                    .child(fill)
-                    .child(progress_canvas)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event, _window, cx| {
-                            this.seek_from_progress_click(event, cx);
-                        }),
-                    ),
-            )
+            .child(progress_slider)
             .child(
                 div()
                     .text_size(px(10.))

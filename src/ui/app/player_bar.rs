@@ -1,12 +1,13 @@
 use gpui::{
-    AnyElement, AnyView, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, Render,
-    Window, canvas, div, img, prelude::*, px, relative, rgb,
+    AnyElement, AnyView, Context, FontWeight, IntoElement, Render, Window, div, img, prelude::*,
+    px, rgb,
 };
 
 use crate::core::{config, log, models::format_position};
 use crate::player::{PlayerState, RepeatMode};
 use crate::ui::{icons, theme};
 
+use super::slider::{self, SliderKind};
 use super::MusicApp;
 
 struct TooltipLabel {
@@ -55,8 +56,15 @@ impl MusicApp {
             ),
         };
 
-        let progress = state.progress();
-        let volume_progress = (state.volume / 100.0).clamp(0.0, 1.0) as f32;
+        let (progress, position_secs, duration_secs) = self.displayed_progress(state);
+        let volume_percent = self.displayed_volume_percent(state);
+        let volume_progress = (volume_percent / 100.0).clamp(0.0, 1.0);
+        let dragging_progress = self
+            .slider_drag
+            .is_some_and(|drag| drag.kind == SliderKind::Progress);
+        let dragging_volume = self
+            .slider_drag
+            .is_some_and(|drag| drag.kind == SliderKind::Volume);
         let play_icon = if state.playing {
             icons::PAUSE
         } else {
@@ -263,51 +271,22 @@ impl MusicApp {
             .child(next_button)
             .child(repeat_button);
 
-        let progress_bounds = self.progress_bounds.clone();
-        let progress_canvas = canvas(
-            |_, _, _| {},
-            move |bounds, _, _, _| {
-                *progress_bounds.borrow_mut() = Some(bounds);
-            },
+        let progress_bar = slider::slider_surface(
+            "player-progress",
+            "player-progress-slider",
+            SliderKind::Progress,
+            progress,
+            dragging_progress,
+            theme::ACCENT(),
+            theme::ACCENT(),
+            self.progress_bounds.clone(),
+            cx,
         )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
+        .flex_1()
+        .min_w(px(0.));
 
-        let progress_bar = div()
-            .id("player-progress")
-            .relative()
-            .flex_1()
-            .h(px(16.))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                    this.seek_from_progress_click(event, cx);
-                }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(4.))
-                    .rounded_full()
-                    .bg(rgb(theme::PROGRESS_TRACK()))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(progress))
-                            .rounded_full()
-                            .bg(rgb(theme::ACCENT())),
-                    ),
-            )
-            .child(progress_canvas);
-
-        let duration_text = if state.duration_secs > 0.0 {
-            format_position(state.duration_secs)
+        let duration_text = if duration_secs > 0.0 {
+            format_position(duration_secs)
         } else {
             "00:00".to_string()
         };
@@ -319,18 +298,18 @@ impl MusicApp {
             .gap(px(10.))
             .child(
                 div()
-                    .w(px(38.))
+                    .w(px(42.))
                     .flex_none()
                     .flex()
                     .justify_end()
                     .text_size(px(11.))
                     .text_color(rgb(theme::TEXT_MUTED()))
-                    .child(format_position(state.position_secs)),
+                    .child(format_position(position_secs)),
             )
             .child(progress_bar)
             .child(
                 div()
-                    .w(px(38.))
+                    .w(px(42.))
                     .flex_none()
                     .text_size(px(11.))
                     .text_color(rgb(theme::TEXT_MUTED()))
@@ -346,48 +325,18 @@ impl MusicApp {
             .child(controls)
             .child(progress_row);
 
-        let volume_bounds = self.volume_bounds.clone();
-        let volume_canvas = canvas(
-            |_, _, _| {},
-            move |bounds, _, _, _| {
-                *volume_bounds.borrow_mut() = Some(bounds);
-            },
+        let volume_bar = slider::slider_surface(
+            "player-volume",
+            "player-volume-slider",
+            SliderKind::Volume,
+            volume_progress,
+            dragging_volume,
+            theme::TEXT_SECONDARY(),
+            theme::TEXT(),
+            self.volume_bounds.clone(),
+            cx,
         )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
-
-        let volume_bar = div()
-            .id("player-volume")
-            .relative()
-            .w(px(88.))
-            .h(px(16.))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                    this.set_volume_from_click(event, cx);
-                }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(4.))
-                    .rounded_full()
-                    .bg(rgb(theme::PROGRESS_TRACK()))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(volume_progress))
-                            .rounded_full()
-                            .bg(rgb(theme::TEXT_SECONDARY())),
-                    ),
-            )
-            .child(volume_canvas);
+        .w(px(88.));
 
         let muted = self.muted_volume.is_some();
         let mute_button = div()
@@ -459,7 +408,7 @@ impl MusicApp {
                     .w(px(32.))
                     .text_size(px(11.))
                     .text_color(rgb(theme::TEXT_MUTED()))
-                    .child(format!("{:.0}%", state.volume)),
+                    .child(format!("{:.0}%", volume_percent)),
             )
             .child(lyrics_button)
             .child(mini_button);
@@ -479,41 +428,6 @@ impl MusicApp {
             .child(center)
             .child(right)
             .into_any_element()
-    }
-
-    pub(super) fn seek_from_progress_click(
-        &mut self,
-        event: &MouseDownEvent,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(bounds) = self.progress_bounds.borrow().clone() else {
-            return;
-        };
-        let duration = self.engine.state().duration_secs;
-        let width = bounds.size.width.as_f32();
-        if duration <= 0.0 || width <= 0.0 {
-            return;
-        }
-        let relative_x = (event.position.x - bounds.origin.x).as_f32();
-        let ratio = (relative_x / width).clamp(0.0, 1.0) as f64;
-        let target = duration * ratio;
-        self.engine.seek_to(target);
-        self.save_queue();
-        log::info(format!("跳转播放进度：{target:.1} / {duration:.1} 秒"));
-        cx.notify();
-    }
-
-    fn set_volume_from_click(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        let Some(bounds) = self.volume_bounds.borrow().clone() else {
-            return;
-        };
-        let width = bounds.size.width.as_f32();
-        if width <= 0.0 {
-            return;
-        }
-        let relative_x = (event.position.x - bounds.origin.x).as_f32();
-        let percent = ((relative_x / width).clamp(0.0, 1.0) as f64 * 100.0).round();
-        self.set_volume(percent, cx);
     }
 
     pub(super) fn set_volume(&mut self, percent: f64, cx: &mut Context<Self>) {
