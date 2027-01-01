@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 anyhow = "1"
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 libmpv2 = { version = "=7.0.1", default-features = false }
 md-5 = "=0.10.6"
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
@@ -23,6 +24,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

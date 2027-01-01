@@ -17,12 +17,12 @@ use std::time::{Duration, Instant};
 use gpui::{
     Bounds, Context, FocusHandle, Image, ImageFormat, IntoElement, Keystroke, Pixels, Render,
     ScrollStrategy, Subscription, UniformListScrollHandle, Window, WindowAppearance, div,
-    prelude::*, px, rgb,
+    prelude::*, px,
 };
 
 use crate::{
     core::{
-        config::{self, AppConfig, ThemePreference},
+        config::{self, AppConfig, BackgroundSource, ThemePreference},
         credential::CredentialStore,
         demo,
         download::DownloadError,
@@ -42,6 +42,7 @@ use crate::{
 
 use super::{icons, theme};
 
+mod background_settings;
 mod cover_ui;
 mod list_views;
 mod lyrics_panel;
@@ -56,8 +57,10 @@ mod settings_form;
 mod sidebar;
 mod slider;
 mod text_input;
+mod titlebar;
 mod views;
 
+use background_settings::{BG_SLIDER_COUNT, BgSliderDrag};
 use overlays::{
     ContextMenuState, GlobalNotice, ModalState, PlaylistContextMenuState, PlaylistOp,
     PlaylistOpResult, PlaylistSortDraft, PlaylistSortMenuState,
@@ -189,6 +192,13 @@ pub(super) enum WorkerEvent {
         track_id: String,
         result: Result<Option<String>, String>,
     },
+    /// 自定义壁纸后台处理完成：缓存指纹 key 与生成的缓存图路径（失败为中文原因）。
+    BackgroundReady {
+        key: String,
+        result: Result<PathBuf, String>,
+    },
+    /// 原生「选择壁纸」对话框在后台线程返回：Some 为选中路径，None 为取消/关闭。
+    WallpaperPicked(Option<PathBuf>),
 }
 
 #[derive(Debug, Default)]
@@ -267,6 +277,17 @@ pub struct MusicApp {
     mini_progress_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// 当前正在拖动的滑块（进度 / 迷你进度 / 音量）。
     slider_drag: Option<SliderDragState>,
+    /// 设置页背景/玻璃滑杆：轨道边界、拖动状态。
+    bg_slider_bounds: [Rc<RefCell<Option<Bounds<Pixels>>>>; BG_SLIDER_COUNT],
+    bg_slider_drag: Option<BgSliderDrag>,
+    /// 当前窗口背景图（默认预烘焙背景或已缓存的自定义壁纸）。
+    background_image: Option<Arc<Image>>,
+    /// 自定义壁纸后台处理状态：是否处理中、当前任务的缓存指纹、最近一次错误。
+    background_processing: bool,
+    background_job_key: Option<String>,
+    background_error: Option<String>,
+    /// 原生选择壁纸对话框是否已弹出（后台线程执行，避免阻塞窗口消息循环导致重入崩溃）。
+    background_picker_open: bool,
     /// 进度条松手 seek 后的短暂显示保持，避免内核回传旧位置造成滑块回弹。
     progress_hold: Option<ProgressHold>,
     /// 音量拖动时上一次向播放内核发送预览音量的时间。
@@ -353,6 +374,10 @@ impl MusicApp {
             ThemePreference::System => system_light,
         };
         theme::set_light(initial_light);
+        theme::set_glass_tuning(
+            config.background.glass_transparency,
+            config.background.glass_highlight,
+        );
 
         let db_path = config::library_db_path();
         let (cached_tracks, library_stats) = match library::load_cached_library(&db_path) {
@@ -482,6 +507,13 @@ impl MusicApp {
             volume_bounds,
             mini_progress_bounds,
             slider_drag: None,
+            bg_slider_bounds: std::array::from_fn(|_| Rc::new(RefCell::new(None))),
+            bg_slider_drag: None,
+            background_image: None,
+            background_processing: false,
+            background_job_key: None,
+            background_error: None,
+            background_picker_open: false,
             progress_hold: None,
             volume_preview_last_at: None,
             playlist_drag: None,
@@ -530,6 +562,7 @@ impl MusicApp {
             playlist_sort_draft: None,
             _activation_sub: None,
         };
+        app.init_background(cx);
         app.start_ticker(cx);
         // 配置已完整且密码已保存、但没有本地缓存时，后台自动同步一次。
         if app.should_auto_sync() {
@@ -591,6 +624,7 @@ impl MusicApp {
     fn apply_theme(&mut self, cx: &mut Context<Self>) {
         let light = self.resolve_light();
         theme::set_light(light);
+        self.reload_background_for_theme(light);
         crate::apply_titlebar_theme();
         cx.notify();
     }
@@ -1638,18 +1672,27 @@ impl Render for MusicApp {
             None
         };
         let player_bar = self.render_player_bar(cx, &state);
+        let titlebar = self.render_titlebar(cx);
         let overlays = self.render_overlays(cx);
         let playlist_drag_overlay = self.render_playlist_drag_overlay();
+        let background_image = self.background_image.clone();
+        let dim = (self.config.background.dim.clamp(0.0, 70.0) / 100.0).clamp(0.0, 1.0);
+        let uses_ambient = self.config.background.source == BackgroundSource::Preset;
+        theme::set_lens_active(uses_ambient);
 
-        div()
+        let mut root = div()
             .id("app-root")
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme::BG()))
-            .text_color(rgb(theme::TEXT()))
+            .overflow_hidden()
+            .bg(theme::app_background())
+            .text_color(theme::text_primary_hsla())
             .font_family("Microsoft YaHei")
+            .on_mouse_move(cx.listener(|_this, _event, window, _cx| {
+                window.refresh();
+            }))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
@@ -1661,29 +1704,79 @@ impl Render for MusicApp {
                 cx.listener(|this, _event, _window, cx| {
                     this.close_context_menu_on_root_click(cx);
                 }),
-            )
-            .child(
+            );
+        if uses_ambient {
+            root = root.child(theme::ambient_light());
+        } else if let Some(image) = background_image {
+            root = root.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(sidebar)
-                    .child(main)
-                    .children(lyrics_panel),
-            )
-            .child(player_bar)
-            .children(overlays)
-            .children(playlist_drag_overlay)
-            .child(slider::window_drag_mouse_listeners(cx))
-            .into_any_element()
+                    .id("app-background-image")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(
+                        gpui::img(image)
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover),
+                    ),
+            );
+        }
+        if dim > 0.0001 {
+            root = root.child(
+                div()
+                    .id("app-background-dim")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(gpui::Hsla::from(gpui::rgb(0x000000)).opacity(dim)),
+            );
+        }
+        root = root.child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .child(titlebar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .px(px(20.))
+                        .pb(px(100.))
+                        .gap(px(16.))
+                        .child(sidebar)
+                        .child(main)
+                        .children(lyrics_panel),
+                ),
+        );
+        root.child(
+            div()
+                .absolute()
+                .bottom(px(14.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .px(px(20.))
+                .child(div().w_full().max_w(px(1480.)).child(player_bar)),
+        )
+        .children(overlays)
+        .children(playlist_drag_overlay)
+        .child(slider::window_drag_mouse_listeners(cx))
+        .into_any_element()
     }
 }
 
 fn theme_preference_label(preference: ThemePreference) -> &'static str {
     match preference {
-        ThemePreference::Dark => "深色",
-        ThemePreference::Light => "浅色",
+        ThemePreference::Dark => "深色 · 石墨玻璃",
+        ThemePreference::Light => "浅色 · 晨雾珍珠",
         ThemePreference::System => "跟随系统",
     }
 }

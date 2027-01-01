@@ -140,6 +140,10 @@ impl MusicApp {
             self.handle_slider_mouse_move(event, cx);
             return;
         }
+        if self.bg_slider_drag.is_some() {
+            self.handle_bg_slider_mouse_move(event, cx);
+            return;
+        }
         self.handle_playlist_drag_mouse_move(event, cx);
     }
 
@@ -159,6 +163,10 @@ impl MusicApp {
                 }
             }
             self.finish_slider_drag(cx);
+            return;
+        }
+        if self.bg_slider_drag.is_some() {
+            self.handle_bg_slider_mouse_up(event, cx);
             return;
         }
         self.finish_playlist_drag(cx);
@@ -253,6 +261,7 @@ impl MusicApp {
     /// 窗口失焦时收尾任何进行中的拖拽（音量/进度按当前值提交；排序拖拽取消未落位的本次拖动）。
     pub(super) fn finish_active_drags(&mut self, cx: &mut Context<Self>) {
         self.finish_slider_drag(cx);
+        self.finish_bg_slider_drag(cx);
         self.cancel_playlist_drag_restore(cx);
     }
 }

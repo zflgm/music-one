@@ -2811,6 +2811,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "image",
  "libmpv2",
  "md-5 0.10.6",
  "rusqlite",

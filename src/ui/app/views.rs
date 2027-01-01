@@ -93,36 +93,44 @@ impl MusicApp {
             );
         }
         topbar_right = topbar_right.child(search_box);
+        let playlist_detail_open = !self.search_box.is_active()
+            && self.active_view == NavView::Playlists
+            && matches!(&self.detail, Some(DetailView::Playlist(_)));
+        let topbar_left = if playlist_detail_open {
+            div().into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary_hsla())
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::text_muted_hsla())
+                        .truncate()
+                        .child(subtitle),
+                )
+                .into_any_element()
+        };
         let topbar = div()
-            .h(px(72.))
+            .h(if playlist_detail_open { px(52.) } else { px(64.) })
             .flex_none()
-            .px(px(28.))
+            .px(px(24.))
             .flex()
             .items_center()
-            .justify_between()
+            .justify_end()
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT()))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .min_w(px(0.))
-                    .child(
-                        div()
-                            .text_size(px(21.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT()))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme::TEXT_MUTED()))
-                            .truncate()
-                            .child(subtitle),
-                    ),
-            )
+            .border_color(theme::line_color())
+            .when(!playlist_detail_open, |bar| bar.justify_between())
+            .child(topbar_left)
             .child(topbar_right);
 
         let detail = self.detail.clone();
@@ -149,15 +157,25 @@ impl MusicApp {
             }
         };
 
+        // 主内容区不再套一整块大玻璃：页面直接铺在环境光背景上，
+        // 玻璃只出现在侧栏、播放条、歌词栏以及歌单/设置这类有独立边界的卡片上。
+        let wrapped_content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(content)
+            .into_any_element();
+
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .bg(rgb(theme::BG()))
             .child(topbar)
-            .child(content)
+            .child(wrapped_content)
             .into_any_element()
     }
 
@@ -208,19 +226,18 @@ impl MusicApp {
 
         div()
             .id("global-search")
-            .relative()
-            .w(px(300.))
-            .h(px(36.))
+            .w(px(280.))
+            .h(px(34.))
             .flex_none()
             .px(px(12.))
             .rounded_full()
-            .bg(rgb(theme::SURFACE()))
+            .bg(theme::subtle_surface())
             .border_1()
-            .border_color(rgb(if focused {
-                theme::ACCENT()
+            .border_color(if focused {
+                theme::accent_border()
             } else {
-                theme::BORDER()
-            }))
+                theme::glass_border()
+            })
             .flex()
             .items_center()
             .gap(px(8.))
@@ -245,7 +262,6 @@ impl MusicApp {
             ))
             .child(
                 div()
-                    .relative()
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
@@ -396,16 +412,16 @@ impl MusicApp {
 
     fn render_song_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let header = div()
-            .h(px(36.))
+            .h(px(32.))
             .flex_none()
             .px(px(12.))
             .flex()
             .items_center()
             .gap(px(12.))
             .border_b_1()
-            .border_color(rgb(theme::BORDER()))
-            .text_size(px(11.5))
-            .text_color(rgb(theme::TEXT_MUTED()))
+            .border_color(theme::line_color())
+            .text_size(px(10.5))
+            .text_color(theme::text_muted_hsla())
             .child(div().w(px(30.)).child("#"))
             .child(div().flex_1().child("歌曲"))
             .child(div().w(px(160.)).child("艺术家"))
@@ -436,29 +452,32 @@ impl MusicApp {
                             .into_any_element()
                     };
 
-                    rows.push(
-                        div()
-                            .id(index)
-                            .w_full()
-                            .h(px(46.))
-                            .px(px(12.))
-                            .rounded_md()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .cursor_pointer()
-                            .bg(rgb(if is_current {
-                                theme::ROW_ACTIVE()
+                    let mut row = div()
+                        .id(index)
+                        .w_full()
+                        .h(px(50.))
+                        .px(px(12.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .cursor_pointer()
+                        .hover(move |style| {
+                            if is_current {
+                                style
                             } else {
-                                theme::BG()
-                            }))
-                            .hover(move |style| {
-                                style.bg(rgb(if is_current {
-                                    theme::ROW_ACTIVE()
-                                } else {
-                                    theme::ROW_HOVER()
-                                }))
-                            })
+                                style.bg(theme::hover_bg())
+                            }
+                        });
+                    if is_current {
+                        row = row
+                            .bg(theme::row_active_background())
+                            .border_color(theme::row_active_border());
+                    }
+                    rows.push(
+                        row
                             .on_mouse_down(
                                 MouseButton::Right,
                                 move |event: &MouseDownEvent, _window, cx| {
@@ -501,12 +520,12 @@ impl MusicApp {
                                             .flex_1()
                                             .min_w(px(0.))
                                             .truncate()
-                                            .text_size(px(13.5))
-                                            .text_color(rgb(if is_current {
-                                                theme::ACCENT_SOFT()
+                                            .text_size(px(13.))
+                                            .text_color(if is_current {
+                                                theme::accent_text_hsla()
                                             } else {
-                                                theme::TEXT()
-                                            }))
+                                                theme::text_primary_hsla()
+                                            })
                                             .child(track.title.clone()),
                                     ),
                             )

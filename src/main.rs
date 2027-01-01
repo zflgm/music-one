@@ -31,6 +31,8 @@ fn main() {
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from("Music One")),
+                    // 自绘标题栏：隐藏 Windows 原生标题栏，窗口控制按钮放进软件自己的顶栏。
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -109,6 +111,9 @@ pub(crate) fn apply_titlebar_theme() -> bool {
     let hwnd = raw as *mut c_void;
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const c_void, 4);
+        // 33 = DWMWA_WINDOW_CORNER_PREFERENCE，2 = DWMWCP_ROUND。无边框窗口也保留 Win11 圆角。
+        let corner: i32 = 2;
+        let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const _ as *const c_void, 4);
         // 35 = DWMWA_CAPTION_COLOR，COLORREF 为 0x00BBGGRR。
         let _ = DwmSetWindowAttribute(
             hwnd,

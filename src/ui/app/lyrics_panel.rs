@@ -13,9 +13,9 @@ impl MusicApp {
             .items_center()
             .justify_between()
             .px(px(16.))
-            .py(px(12.))
+            .py(px(14.))
             .border_b(px(1.))
-            .border_color(rgb(theme::BORDER_SOFT()))
+            .border_color(theme::line_color())
             .child(
                 div()
                     .text_size(px(14.))
@@ -31,7 +31,7 @@ impl MusicApp {
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT_MUTED()))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::ROW_HOVER())).text_color(rgb(theme::TEXT())))
+                    .hover(|style| style.bg(theme::hover_bg()).text_color(theme::text_primary_hsla()))
                     .child("收起")
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.toggle_lyrics(cx);
@@ -131,7 +131,7 @@ impl MusicApp {
                             .text_size(px(11.))
                             .text_color(rgb(theme::TEXT_MUTED()))
                             .border_t(px(1.))
-                            .border_color(rgb(theme::BORDER_SOFT()))
+                            .border_color(theme::line_color())
                             .child(hint),
                     )
                     .into_any_element()
@@ -143,14 +143,19 @@ impl MusicApp {
         };
 
         div()
-            .w(px(320.))
+            .w(px(300.))
             .h_full()
             .flex_none()
+            .relative()
             .flex()
             .flex_col()
-            .bg(rgb(theme::SIDEBAR()))
-            .border_l(px(1.))
-            .border_color(rgb(theme::BORDER_SOFT()))
+            .rounded(px(theme::PANEL_RADIUS))
+            .overflow_hidden()
+            .bg(theme::panel_background())
+            .border_1()
+            .border_color(theme::glass_border())
+            .shadow(theme::panel_shadow())
+            .child(theme::reflection(theme::PANEL_RADIUS))
             .child(header)
             .child(body)
             .into_any_element()

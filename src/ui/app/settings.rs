@@ -281,6 +281,12 @@ impl MusicApp {
             WorkerEvent::LyricsLoaded { track_id, result } => {
                 self.handle_lyrics_loaded(track_id, result, cx);
             }
+            WorkerEvent::BackgroundReady { key, result } => {
+                self.handle_background_ready(key, result, cx);
+            }
+            WorkerEvent::WallpaperPicked(picked) => {
+                self.handle_wallpaper_picked(picked, cx);
+            }
             WorkerEvent::SyncProgress(progress) => {
                 if self.worker_busy == Some(Operation::Syncing) {
                     self.sync_progress = Some(progress);
@@ -509,9 +515,19 @@ impl MusicApp {
     // ---------- 设置页渲染 ----------
 
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        use super::background_settings::BgSliderKind;
+
         let connection_card = self.render_connection_card(cx);
-        let app_card = settings_card("外观与播放")
+        let appearance_card = settings_card("外观与背景")
             .child(self.render_theme_row(cx))
+            .child(self.render_background_wallpaper_row(cx))
+            .child(self.render_background_slider_row(BgSliderKind::Blur, cx))
+            .child(self.render_background_slider_row(BgSliderKind::Dim, cx))
+            .child(self.render_background_slider_row(BgSliderKind::Saturation, cx))
+            .child(self.render_background_slider_row(BgSliderKind::GlassTransparency, cx))
+            .child(self.render_background_slider_row(BgSliderKind::GlassHighlight, cx))
+            .child(self.render_background_hint());
+        let app_card = settings_card("播放与显示")
             .child(self.render_show_random_all_row(cx))
             .child(self.render_setting_tech_ids_row(cx))
             .child(self.render_setting_download_dir_row(cx))
@@ -568,6 +584,7 @@ impl MusicApp {
             .pt(px(18.))
             .pb(px(24.))
             .gap(px(12.))
+            .child(appearance_card)
             .child(connection_card)
             .child(app_card)
             .child(shortcuts_card)
@@ -578,38 +595,74 @@ impl MusicApp {
     fn render_theme_row(&self, cx: &mut Context<Self>) -> AnyElement {
         use config::ThemePreference;
         let choices = [
-            (ThemePreference::Dark, "深色", "theme-dark"),
-            (ThemePreference::Light, "浅色", "theme-light"),
-            (ThemePreference::System, "跟随系统", "theme-system"),
+            (ThemePreference::Dark, "深色 · 石墨玻璃", "theme-dark", false),
+            (ThemePreference::Light, "浅色 · 晨雾珍珠", "theme-light", true),
         ];
         let mut buttons = div().flex().items_center().gap(px(8.));
-        for (preference, label, id) in choices {
+        for (preference, label, id, is_light_swatch) in choices {
             let active = self.config.theme == preference;
+            let swatch = div()
+                .size(px(18.))
+                .flex_none()
+                .rounded(px(6.))
+                .bg(if is_light_swatch {
+                    gpui::linear_gradient(
+                        135.0,
+                        gpui::linear_color_stop(rgb(0xF4F7FD), 0.0),
+                        gpui::linear_color_stop(rgb(0xD9E1F0), 1.0),
+                    )
+                } else {
+                    gpui::linear_gradient(
+                        135.0,
+                        gpui::linear_color_stop(rgb(0x13161F), 0.0),
+                        gpui::linear_color_stop(rgb(0x07080C), 1.0),
+                    )
+                })
+                .border_1()
+                .border_color(theme::glass_border())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(if is_light_swatch {
+                            rgb(0xF7673B)
+                        } else {
+                            rgb(0xFF4D7C)
+                        }),
+                );
             buttons = buttons.child(
                 div()
                     .id(id)
+                    .h(px(34.))
                     .px(px(12.))
-                    .py(px(5.))
-                    .rounded_lg()
+                    .rounded(px(12.))
                     .border_1()
-                    .border_color(rgb(if active {
-                        theme::ACCENT()
+                    .border_color(if active {
+                        theme::accent_border()
                     } else {
-                        theme::BORDER()
-                    }))
-                    .bg(rgb(if active {
-                        theme::ACCENT_DIM()
+                        theme::glass_border()
+                    })
+                    .bg(if active {
+                        theme::accent_soft_background()
                     } else {
-                        theme::SURFACE()
-                    }))
+                        theme::subtle_surface()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
                     .text_size(px(12.))
-                    .text_color(rgb(if active {
-                        theme::ACCENT_SOFT()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active {
+                        theme::accent_text_hsla()
                     } else {
-                        theme::TEXT_SECONDARY()
-                    }))
+                        theme::text_secondary_hsla()
+                    })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::ROW_HOVER())))
+                    .hover(|style| style.bg(theme::hover_bg()))
+                    .child(swatch)
                     .child(label)
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.set_theme_preference(preference, cx);
@@ -623,7 +676,7 @@ impl MusicApp {
             .py(px(5.))
             .child(
                 div()
-                    .w(px(88.))
+                    .w(px(120.))
                     .flex_none()
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT_MUTED()))
@@ -885,7 +938,6 @@ impl MusicApp {
             .child(
                 div()
                     .id(field.element_id())
-                    .relative()
                     .w(px(560.))
                     .h(px(38.))
                     .rounded_lg()
@@ -993,15 +1045,17 @@ fn status_line(color: u32, text: String) -> AnyElement {
         .into_any_element()
 }
 
-fn settings_card(title: &'static str) -> Div {
+pub(super) fn settings_card(title: &'static str) -> Div {
     div()
         .flex_none()
         .flex()
         .flex_col()
         .rounded_xl()
-        .bg(rgb(theme::SURFACE()))
+        .overflow_hidden()
+        .bg(theme::panel_background())
         .border_1()
-        .border_color(rgb(theme::BORDER()))
+        .border_color(theme::glass_border())
+        .shadow(theme::panel_shadow())
         .px(px(18.))
         .py(px(14.))
         .child(

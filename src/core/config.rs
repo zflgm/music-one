@@ -22,10 +22,86 @@ pub enum ThemePreference {
     System,
 }
 
+/// 背景来源：跟随深浅主题的默认预烘焙预设，或用户本地壁纸（首次使用/改参数时处理一次并缓存）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundSource {
+    #[default]
+    Preset,
+    Wallpaper,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundConfig {
+    pub source: BackgroundSource,
+    /// 本地壁纸绝对路径；仅 `source = wallpaper` 时生效。
+    pub wallpaper_path: Option<String>,
+    /// 壁纸模糊半径（0–60），处理壁纸时写入缓存图。
+    pub blur: f32,
+    /// 压暗遮罩百分比（0–70），运行时叠加，不重新处理图片。
+    pub dim: f32,
+    /// 壁纸饱和度百分比（80–140），处理壁纸时写入缓存图。
+    pub saturation: f32,
+    /// 玻璃通透度（0–100，默认 50 对应现有观感；越高越通透）。
+    pub glass_transparency: f32,
+    /// 玻璃边缘高光强度（0–100，默认 50 对应现有观感）。
+    pub glass_highlight: f32,
+}
+
+impl Default for BackgroundConfig {
+    fn default() -> Self {
+        Self {
+            source: BackgroundSource::Preset,
+            wallpaper_path: None,
+            blur: 28.0,
+            dim: 0.0,
+            saturation: 100.0,
+            glass_transparency: 50.0,
+            glass_highlight: 50.0,
+        }
+    }
+}
+
+impl BackgroundConfig {
+    pub fn normalized(mut self) -> Self {
+        self.blur = if self.blur.is_finite() { self.blur.clamp(0.0, 60.0) } else { 28.0 };
+        self.dim = if self.dim.is_finite() { self.dim.clamp(0.0, 70.0) } else { 0.0 };
+        self.saturation = if self.saturation.is_finite() {
+            self.saturation.clamp(80.0, 140.0)
+        } else {
+            100.0
+        };
+        self.glass_transparency = if self.glass_transparency.is_finite() {
+            self.glass_transparency.clamp(0.0, 100.0)
+        } else {
+            50.0
+        };
+        self.glass_highlight = if self.glass_highlight.is_finite() {
+            self.glass_highlight.clamp(0.0, 100.0)
+        } else {
+            50.0
+        };
+        if self
+            .wallpaper_path
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            self.wallpaper_path = None;
+        }
+        if self.source == BackgroundSource::Wallpaper && self.wallpaper_path.is_none() {
+            self.source = BackgroundSource::Preset;
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ThemePreference,
+    /// 背景来源、壁纸与玻璃参数。
+    pub background: BackgroundConfig,
     /// 音量百分比，0–100。
     pub volume: f64,
     pub active_source: SourceKind,
@@ -47,6 +123,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemePreference::Dark,
+            background: BackgroundConfig::default(),
             volume: 65.0,
             active_source: SourceKind::Local,
             window: WindowConfig::default(),
@@ -69,6 +146,7 @@ impl AppConfig {
         self.volume = self.volume.clamp(0.0, 100.0);
         self.window.width = self.window.width.clamp(960.0, 3840.0);
         self.window.height = self.window.height.clamp(640.0, 2160.0);
+        self.background = self.background.clone().normalized();
         if self
             .download_dir
             .as_deref()
@@ -240,6 +318,9 @@ mod tests {
     fn default_config_is_dark_and_safe() {
         let config = AppConfig::default();
         assert_eq!(config.theme, ThemePreference::Dark);
+        assert_eq!(config.background.source, BackgroundSource::Preset);
+        assert_eq!(config.background.blur, 28.0);
+        assert_eq!(config.background.glass_transparency, 50.0);
         assert_eq!(config.volume, 65.0);
         assert_eq!(config.window.width, 1280.0);
         assert!(!config.show_random_all);
@@ -306,6 +387,34 @@ mod tests {
         let loaded = load_from(&path).unwrap();
         assert_eq!(loaded, config);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn background_config_normalizes_ranges_and_empty_wallpaper() {
+        let config = BackgroundConfig {
+            source: BackgroundSource::Wallpaper,
+            wallpaper_path: None,
+            blur: 999.0,
+            dim: -4.0,
+            saturation: 20.0,
+            glass_transparency: 180.0,
+            glass_highlight: f32::NAN,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(config.source, BackgroundSource::Preset);
+        assert_eq!(config.blur, 60.0);
+        assert_eq!(config.dim, 0.0);
+        assert_eq!(config.saturation, 80.0);
+        assert_eq!(config.glass_transparency, 100.0);
+        assert_eq!(config.glass_highlight, 50.0);
+    }
+
+    #[test]
+    fn old_config_without_background_uses_defaults() {
+        let old = r#"{"theme":"light","volume":80.0}"#;
+        let config: AppConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(config.background, BackgroundConfig::default());
     }
 
     #[test]

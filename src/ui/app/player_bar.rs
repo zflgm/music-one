@@ -56,6 +56,11 @@ impl MusicApp {
             ),
         };
 
+        let subtitle_color = if subtitle_color == theme::DANGER() {
+            gpui::Hsla::from(rgb(subtitle_color))
+        } else {
+            theme::text_muted_hsla()
+        };
         let (progress, position_secs, duration_secs) = self.displayed_progress(state);
         let volume_percent = self.displayed_volume_percent(state);
         let volume_progress = (volume_percent / 100.0).clamp(0.0, 1.0);
@@ -100,7 +105,7 @@ impl MusicApp {
             }));
 
         let left = div()
-            .w(px(300.))
+            .w(px(272.))
             .flex_none()
             .flex()
             .items_center()
@@ -108,31 +113,37 @@ impl MusicApp {
             .child(match current_track.and_then(|track| track.cover_art_id.as_deref()) {
                 Some(_) => self.cover_thumbnail(
                     current_track.and_then(|track| track.cover_art_id.as_deref()),
-                    54.0,
+                    46.0,
                     icons::ALBUM,
                 ),
-                None => img(self.logo.clone()).size(px(54.)).flex_none().into_any_element(),
+                None => div()
+                    .size(px(46.))
+                    .flex_none()
+                    .rounded(px(13.))
+                    .overflow_hidden()
+                    .child(img(self.logo.clone()).size(px(46.)).flex_none())
+                    .into_any_element(),
             })
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .flex_1()
                     .min_w(px(0.))
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(13.5))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT()))
+                            .text_color(theme::text_primary_hsla())
                             .child(title),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(11.5))
-                            .text_color(rgb(subtitle_color))
+                            .text_size(px(10.5))
+                            .text_color(subtitle_color)
                             .child(subtitle),
                     ),
             )
@@ -152,15 +163,18 @@ impl MusicApp {
 
         let play_button = div()
             .id("player-toggle")
-            .size(px(38.))
+            .size(px(36.))
             .rounded_full()
-            .bg(rgb(theme::ACCENT()))
+            .bg(theme::accent_play_gradient())
+            .border_1()
+            .border_color(gpui::Hsla::from(rgb(0xFFFFFF)).opacity(0.28))
+            .shadow(theme::accent_glow())
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::ACCENT_HOVER())))
-            .child(icons::icon(play_icon, 16.0, 0xFFFFFF))
+            .hover(|style| style.opacity(0.92))
+            .child(icons::icon(play_icon, 15.0, 0xFFFFFF))
             .on_click(cx.listener(|this, _event, _window, cx| this.toggle_play(cx)));
 
         let next_button = div()
@@ -213,7 +227,6 @@ impl MusicApp {
         };
         let repeat_inner = if repeat == RepeatMode::One {
             div()
-                .relative()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -321,7 +334,7 @@ impl MusicApp {
             .flex_col()
             .flex_1()
             .min_w(px(0.))
-            .gap(px(3.))
+            .gap(px(4.))
             .child(controls)
             .child(progress_row);
 
@@ -331,12 +344,12 @@ impl MusicApp {
             SliderKind::Volume,
             volume_progress,
             dragging_volume,
-            theme::TEXT_SECONDARY(),
+            theme::ACCENT(),
             theme::TEXT(),
             self.volume_bounds.clone(),
             cx,
         )
-        .w(px(88.));
+        .w(px(78.));
 
         let muted = self.muted_volume.is_some();
         let mute_button = div()
@@ -395,38 +408,61 @@ impl MusicApp {
             }));
 
         let right = div()
-            .w(px(300.))
+            .w(px(272.))
             .flex_none()
             .flex()
             .items_center()
             .justify_end()
-            .gap(px(6.))
+            .gap(px(4.))
             .child(mute_button)
             .child(volume_bar)
             .child(
                 div()
-                    .w(px(32.))
-                    .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_MUTED()))
+                    .w(px(30.))
+                    .text_size(px(10.5))
+                    .text_color(theme::text_muted_hsla())
                     .child(format!("{:.0}%", volume_percent)),
             )
             .child(lyrics_button)
             .child(mini_button);
 
+        // 玻璃底层与内容叠在同一格子里：底层先画（含折射/反光），内容后画，避免反光盖住封面和文字。
         div()
-            .h(px(92.))
+            .h(px(76.))
             .w_full()
             .flex_none()
-            .bg(rgb(theme::PLAYER_BAR()))
-            .border_t_1()
-            .border_color(rgb(theme::BORDER()))
-            .px(px(24.))
-            .flex()
-            .items_center()
-            .gap(px(20.))
-            .child(left)
-            .child(center)
-            .child(right)
+            .grid()
+            .grid_cols(1)
+            .grid_rows(1)
+            .rounded(px(theme::PLAYER_RADIUS))
+            .overflow_hidden()
+            .shadow(theme::player_shadow())
+            .child(
+                div()
+                    .col_start(1)
+                    .row_start(1)
+                    .relative()
+                    .size_full()
+                    .rounded(px(theme::PLAYER_RADIUS))
+                    .overflow_hidden()
+                    .bg(theme::player_background())
+                    .border_1()
+                    .border_color(theme::glass_border_strong())
+                    .child(theme::reflection(theme::PLAYER_RADIUS)),
+            )
+            .child(
+                div()
+                    .col_start(1)
+                    .row_start(1)
+                    .size_full()
+                    .px(px(16.))
+                    .flex()
+                    .items_center()
+                    .gap(px(18.))
+                    .child(left)
+                    .child(center)
+                    .child(right),
+            )
             .into_any_element()
     }
 
