@@ -1066,7 +1066,7 @@ impl MusicApp {
             if failed {
                 bar = bar
                     .child(
-                        toolbar_button("playlist-sort-retry", "重试".into(), true).on_click(
+                        toolbar_button("playlist-sort-retry", "重试保存".into(), true).on_click(
                             cx.listener(|this, _event, _window, cx| {
                                 this.retry_playlist_sort_save(cx);
                             }),

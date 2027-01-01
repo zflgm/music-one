@@ -238,6 +238,8 @@ pub(super) enum ChoiceAction {
     PromptSaveQueue {
         track_ids: Vec<String>,
     },
+    RetryPlaylistSortAndFinish,
+    RollbackPlaylistSortAndFinish,
 }
 
 #[derive(Debug, Clone)]
@@ -1824,6 +1826,29 @@ impl MusicApp {
                 // 窗口已存在，直接聚焦输入框。
                 self.focus_modal_input(window, cx);
             }
+            ChoiceAction::RetryPlaylistSortAndFinish => {
+                self.close_modal(window, cx);
+                if let Some(draft) = self.playlist_sort_draft.as_mut() {
+                    draft.exit_after_sync = true;
+                }
+                self.retry_playlist_sort_save(cx);
+            }
+            ChoiceAction::RollbackPlaylistSortAndFinish => {
+                self.close_modal(window, cx);
+                let can_rollback = self
+                    .playlist_sort_draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.inflight_rev.is_none());
+                if can_rollback {
+                    self.rollback_playlist_sort(cx);
+                    self.finish_playlist_sort_mode(cx);
+                    self.show_toast(
+                        NoticeKind::Info,
+                        "已放弃本次排序修改，恢复为上次同步的顺序",
+                        cx,
+                    );
+                }
+            }
         }
     }
 
@@ -2366,15 +2391,22 @@ impl MusicApp {
         cx.notify();
     }
 
-    /// 点击「完成」或按 Esc：已同步时直接退出；仍有保存任务时等同步完成再退出。
+    /// 点击「完成」或按 Esc：已同步时直接退出；仍有保存任务时等同步完成再退出；
+    /// 已失败时打开确认弹窗，由用户选择重试保存或放弃修改还原，不再暗中重试。
     pub(super) fn finish_playlist_sort_mode(&mut self, cx: &mut Context<Self>) {
         if self.playlist_drag.is_some() {
             self.cancel_playlist_drag_restore(cx);
         }
-        let Some((state, inflight)) = self
+        let Some((state, inflight, playlist_id)) = self
             .playlist_sort_draft
             .as_ref()
-            .map(|draft| (draft.sync.clone(), draft.inflight_rev.is_some()))
+            .map(|draft| {
+                (
+                    draft.sync.clone(),
+                    draft.inflight_rev.is_some(),
+                    draft.playlist_id.clone(),
+                )
+            })
         else {
             return;
         };
@@ -2385,16 +2417,9 @@ impl MusicApp {
                 log::info("完成歌单排序");
                 cx.notify();
             }
-            PlaylistSortSyncState::Pending
-            | PlaylistSortSyncState::Saving
-            | PlaylistSortSyncState::Failed(_) => {
+            PlaylistSortSyncState::Pending | PlaylistSortSyncState::Saving => {
                 if let Some(draft) = self.playlist_sort_draft.as_mut() {
                     draft.exit_after_sync = true;
-                    if matches!(state, PlaylistSortSyncState::Failed(_)) {
-                        draft.retry_left = 1;
-                        draft.sync = PlaylistSortSyncState::Pending;
-                        draft.schedule_seq = draft.schedule_seq.wrapping_add(1);
-                    }
                 }
                 if !inflight {
                     self.start_playlist_sort_save(cx);
@@ -2402,7 +2427,46 @@ impl MusicApp {
                 log::info("完成歌单排序：等待自动同步完成");
                 cx.notify();
             }
+            PlaylistSortSyncState::Failed(_) => {
+                self.open_playlist_sort_unsaved_modal(&playlist_id, cx);
+            }
         }
+    }
+
+    fn open_playlist_sort_unsaved_modal(&mut self, playlist_id: &str, cx: &mut Context<Self>) {
+        let name = self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+            .map(|playlist| playlist.name.clone())
+            .unwrap_or_else(|| "当前歌单".to_string());
+        self.open_choice_modal(
+            ChoiceModal {
+                title: "排序尚未保存".into(),
+                message: format!(
+                    "歌单《{name}》的排序还没有同步到服务器。可以重试保存，或放弃本次修改并还原到上次已同步的顺序。"
+                ),
+                choices: vec![
+                    ChoiceItem {
+                        label: "继续编辑".into(),
+                        style: ChoiceStyle::Secondary,
+                        action: ChoiceAction::Close,
+                    },
+                    ChoiceItem {
+                        label: "还原并退出".into(),
+                        style: ChoiceStyle::Danger,
+                        action: ChoiceAction::RollbackPlaylistSortAndFinish,
+                    },
+                    ChoiceItem {
+                        label: "重试保存".into(),
+                        style: ChoiceStyle::Primary,
+                        action: ChoiceAction::RetryPlaylistSortAndFinish,
+                    },
+                ],
+                busy: false,
+            },
+            cx,
+        );
     }
 
     /// 切换页面或离开歌单详情时调用：不丢失尚未同步的顺序，转入后台同步并在完成后清理草稿。
